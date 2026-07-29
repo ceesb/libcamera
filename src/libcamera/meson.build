@@ -88,22 +88,28 @@ libyaml = dependency('yaml-0.1', default_options : [
 ])
 
 # Use one of gnutls or libcrypto (provided by OpenSSL), trying gnutls first.
-libcrypto = dependency('gnutls', required : false)
-if libcrypto.found()
-    config_h.set('HAVE_GNUTLS', 1)
-else
-    libcrypto = dependency('libcrypto', required : false)
+if ipa_sign_module
+    libcrypto = dependency('gnutls', required : false)
     if libcrypto.found()
-        config_h.set('HAVE_CRYPTO', 1)
+        config_h.set('HAVE_GNUTLS', 1)
+    else
+        libcrypto = dependency('libcrypto', required : false)
+        if libcrypto.found()
+            config_h.set('HAVE_CRYPTO', 1)
+        endif
     endif
-endif
 
-if not libcrypto.found()
-    warning('Neither gnutls nor libcrypto found, all IPA modules will be isolated')
-    summary({'IPA modules signed with': 'None (modules will run isolated)'},
-            section : 'Configuration')
+    if not libcrypto.found()
+        warning('Neither gnutls nor libcrypto found, all IPA modules will be isolated')
+        summary({'IPA modules signed with': 'None (modules will run isolated)'},
+                section : 'Configuration')
+    else
+        summary({'IPA modules signed with' : libcrypto.name()}, section : 'Configuration')
+    endif
 else
-    summary({'IPA modules signed with' : libcrypto.name()}, section : 'Configuration')
+    libcrypto = dependency('', required : false)
+    summary({'IPA modules signed with': 'Disabled (modules will run isolated)'},
+            section : 'Configuration')
 endif
 
 if liblttng.found()

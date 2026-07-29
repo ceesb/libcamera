@@ -16,14 +16,18 @@ summary({
 
 # Module Signing
 openssl = find_program('openssl', required : false)
-if openssl.found()
+if get_option('ipa-signing') and openssl.found()
     ipa_priv_key = custom_target('ipa-priv-key',
                                  output : ['ipa-priv-key.pem'],
                                  command : [gen_ipa_priv_key, '@OUTPUT@'])
     config_h.set('HAVE_IPA_PUBKEY', 1)
     ipa_sign_module = true
 else
-    warning('openssl not found, all IPA modules will be isolated')
+    if get_option('ipa-signing')
+        warning('openssl not found, all IPA modules will be isolated')
+    else
+        message('IPA signing disabled, all IPA modules will be isolated')
+    endif
     ipa_sign_module = false
 endif
 

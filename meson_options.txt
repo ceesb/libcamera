@@ -52,6 +52,11 @@ option('ipas',
                    't31', 'vimc'],
         description : 'Select which IPA modules to build')
 
+option('ipa-signing',
+        type : 'boolean',
+        value : true,
+        description : 'Sign IPA modules for in-process execution')
+
 option('lc-compliance',
         type : 'feature',
         value : 'auto',
