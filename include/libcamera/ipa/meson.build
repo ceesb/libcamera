@@ -69,6 +69,7 @@ pipeline_ipa_mojom_mapping = {
     'rpi/pisp': 'raspberrypi.mojom',
     'rpi/vc4': 'raspberrypi.mojom',
     'simple': 'soft.mojom',
+    't31': 't31.mojom',
     'vimc': 'vimc.mojom',
 }
 

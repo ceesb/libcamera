@@ -222,6 +222,7 @@ pipelines_support = {
     'rpi/pisp':     arch_arm,
     'rpi/vc4':      arch_arm,
     'simple':       ['any'],
+    't31':          ['mips'],
     'uvcvideo':     ['any'],
     'vimc':         ['test'],
     'virtual':      ['any'],

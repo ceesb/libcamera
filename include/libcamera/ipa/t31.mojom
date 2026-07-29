@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+module ipa.t31;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap sensorControls;
+};
+
+interface IPAT31Interface {
+	init(libcamera.IPASettings settings,
+	     libcamera.IPACameraSensorInfo sensorInfo,
+	     libcamera.ControlInfoMap sensorControls)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+	start() => (int32 ret);
+	stop();
+
+	configure(IPAConfigInfo configInfo,
+		  map<uint32, libcamera.IPAStream> streamConfig)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+
+	mapBuffers(array<libcamera.IPABuffer> buffers);
+	unmapBuffers(array<uint32> ids);
+
+	queueRequest(uint32 frame, libcamera.ControlList controls);
+	fillParams(uint32 frame, uint32 bufferId, bool initial)
+		=> (int32 ret, uint32 bytesused);
+	[async] processStats(uint32 frame, uint32 statsBufferId,
+			     uint32 paramsBufferId);
+};
+
+interface IPAT31EventInterface {
+	paramsComputed(uint32 frame, uint32 statsBufferId,
+		       uint32 paramsBufferId, uint32 bytesused);
+	metadataReady(uint32 frame, libcamera.ControlList metadata);
+};
