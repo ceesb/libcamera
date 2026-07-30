@@ -53,6 +53,38 @@ FrameWrap::FrameWrap(GstAllocator *allocator, FrameBuffer *buffer,
 	  buffer_(buffer),
 	  outstandingPlanes_(0)
 {
+	/*
+	 * A single-planar V4L2 NV12 buffer is exposed by libcamera as two
+	 * logical FrameBuffer planes.  Keep it as one GstMemory when the planes
+	 * are adjacent ranges of the same dma-buf.  GstVideoMeta still describes
+	 * the Y and UV offsets, while single-planar V4L2 consumers can import the
+	 * camera dma-buf directly instead of copying it into a staging buffer.
+	 */
+	const Span<const FrameBuffer::Plane> planes = buffer->planes();
+	bool contiguous = !planes.empty();
+	const int fd = contiguous ? planes[0].fd.get() : -1;
+	const unsigned int firstOffset = contiguous ? planes[0].offset : 0;
+	unsigned int end = firstOffset;
+
+	for (const FrameBuffer::Plane &plane : planes) {
+		if (plane.fd.get() != fd || plane.offset != end) {
+			contiguous = false;
+			break;
+		}
+		end += plane.length;
+	}
+
+	if (contiguous) {
+		GstMemory *mem = gst_fd_allocator_alloc(allocator, fd, end,
+						GST_FD_MEMORY_FLAG_DONT_CLOSE);
+		gst_memory_resize(mem, firstOffset, end - firstOffset);
+		gst_mini_object_set_qdata(GST_MINI_OBJECT(mem), getQuark(), this, nullptr);
+		GST_MINI_OBJECT(mem)->dispose = gst_libcamera_allocator_release;
+		g_object_unref(mem->allocator);
+		planes_.push_back(mem);
+		return;
+	}
+
 	for (const FrameBuffer::Plane &plane : buffer->planes()) {
 		GstMemory *mem = gst_fd_allocator_alloc(allocator, plane.fd.get(),
 							plane.offset + plane.length,
