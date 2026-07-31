@@ -186,9 +186,6 @@ int GstLibcameraSrcState::queueRequest()
 	if (!request)
 		return -ENOMEM;
 
-	/* Apply controls */
-	controls_.applyControls(request);
-
 	std::unique_ptr<RequestWrap> wrap =
 		std::make_unique<RequestWrap>(std::move(request));
 
@@ -209,6 +206,13 @@ int GstLibcameraSrcState::queueRequest()
 
 		wrap->attachBuffer(srcpad, buffer);
 	}
+
+	/*
+	 * Consume pending controls only after all buffers have been acquired.
+	 * Running out of buffers is a normal retry condition; consuming controls
+	 * before that point silently loses changes with the abandoned request.
+	 */
+	controls_.applyControls(wrap->request_);
 
 	GST_TRACE_OBJECT(src_, "Requesting buffers");
 

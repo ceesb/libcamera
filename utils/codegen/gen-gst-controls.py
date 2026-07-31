@@ -26,6 +26,7 @@ exposed_controls = [
     'Saturation', 'Sharpness', 'ColourCorrectionMatrix', 'ScalerCrop',
     'DigitalGain', 'AfMode', 'AfRange', 'AfSpeed', 'AfMetering', 'AfWindows',
     'LensPosition', 'Gamma',
+    'TuningProfile',
 ]
 
 
@@ -124,6 +125,9 @@ def extend_control(ctrl):
         ctrl.default = '0'
         ctrl.min = '0'
         ctrl.max = 'G_MAXUINT8'
+    elif ctrl.element_type == 'string':
+        ctrl.gtype = 'string'
+        ctrl.default = 'nullptr'
     elif ctrl.element_type == 'Rectangle':
         ctrl.is_rectangle = True
         ctrl.default = '0'

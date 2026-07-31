@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "algorithms": [
+    { "t31.ae": {
+      "target": 59, "target_high_gain": 88,
+      "initial_exposure_lines": 1346, "initial_analogue_gain_index": 57,
+      "initial_digital_gain": 2.0
+    } },
+    { "t31.awb": {
+      "red_calibration": 1.0, "blue_calibration": 1.0,
+      "prior_red_gain": 0.0, "prior_blue_gain": 0.0
+    } },
+    { "t31.black_level": { "levels": [ 64, 64, 64, 64, 64 ] } },
+    { "t31.gamma": { "exponent": 0.60 } },
+    { "t31.ccm": { "matrix": [
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0
+    ] } },
+    { "t31.bcsh": {
+      "brightness": 0.0, "contrast": 1.12, "saturation": 0.0,
+      "saturation_curve": [ 1.0, 1.0, 1.0, 1.0 ]
+    } },
+    { "t31.tone": {
+      "toe_slope": 0.82, "low_knot": 0.24438,
+      "high_knot": 0.63539, "white_level": 1.0,
+      "local_contrast_reference_profile": false
+    } },
+    { "t31.filters": {
+      "denoise_strength": 1.0, "sharpness": 1.10,
+      "sdns_gaussian_basis": false, "mdns_reference_profile": false
+    } }
+  ]
+}

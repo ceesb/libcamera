@@ -81,10 +81,15 @@ g_param_spec_{{ ctrl.gtype }}(
 	),
 {%- elif ctrl.gtype == 'boolean' %}
 	{{ ctrl.default }},
+{%- elif ctrl.gtype == 'string' %}
+	{{ ctrl.default }},
 {%- elif ctrl.gtype in ['float', 'int', 'int64', 'uchar'] %}
 	{{ ctrl.min }}, {{ ctrl.max }}, {{ ctrl.default }},
 {%- endif %}
 	(GParamFlags) (GST_PARAM_CONTROLLABLE | G_PARAM_READWRITE |
+{%- if ctrl.name == 'TuningProfile' %}
+		       GST_PARAM_MUTABLE_PLAYING |
+{%- endif %}
 		       G_PARAM_STATIC_STRINGS)
 )
 {%- endset %}
@@ -113,6 +118,7 @@ g_param_spec_{{ ctrl.gtype }}(
 bool GstCameraControls::getProperty(guint propId, GValue *value,
 				    [[maybe_unused]] GParamSpec *pspec)
 {
+	std::lock_guard<std::mutex> lock(mutex_);
 	if (!controls_acc_.contains(propId)) {
 		GST_WARNING("Control '%s' is not available, default value will "
 			    "be returned",
@@ -143,6 +149,8 @@ bool GstCameraControls::getProperty(guint propId, GValue *value,
 {%- else %}
 {%- if ctrl.is_rectangle %}
 		gst_libcamera_gvalue_set_rectangle(value, control);
+{%- elif ctrl.gtype == 'string' %}
+		g_value_set_string(value, control.data());
 {%- else %}
 		g_value_set_{{ ctrl.gtype }}(value, control);
 {%- endif %}
@@ -161,6 +169,7 @@ bool GstCameraControls::getProperty(guint propId, GValue *value,
 bool GstCameraControls::setProperty(guint propId, const GValue *value,
 				    [[maybe_unused]] GParamSpec *pspec)
 {
+	std::lock_guard<std::mutex> lock(mutex_);
 	/*
 	 * Check whether the camera capabilities are already available.
 	 * They might not be available if the pipeline has not started yet.
@@ -226,6 +235,8 @@ bool GstCameraControls::setProperty(guint propId, const GValue *value,
 			return true;
 		}
 		Rectangle val = gst_libcamera_gvalue_get_rectangle(value);
+{%- elif ctrl.gtype == 'string' %}
+		std::string_view val = g_value_get_string(value);
 {%- else %}
 		auto val = g_value_get_{{ ctrl.gtype }}(value);
 {%- endif %}
@@ -244,6 +255,7 @@ bool GstCameraControls::setProperty(guint propId, const GValue *value,
 
 void GstCameraControls::setCamera(const std::shared_ptr<libcamera::Camera> &cam)
 {
+	std::lock_guard<std::mutex> lock(mutex_);
 	capabilities_ = cam->controls();
 
 	/*
@@ -271,12 +283,14 @@ void GstCameraControls::setCamera(const std::shared_ptr<libcamera::Camera> &cam)
 
 void GstCameraControls::applyControls(std::unique_ptr<libcamera::Request> &request)
 {
+	std::lock_guard<std::mutex> lock(mutex_);
 	request->controls().merge(controls_);
 	controls_.clear();
 }
 
 void GstCameraControls::readMetadata(libcamera::Request *request)
 {
+	std::lock_guard<std::mutex> lock(mutex_);
 	controls_acc_.merge(request->metadata(),
 			    ControlList::MergePolicy::OverwriteExisting);
 }

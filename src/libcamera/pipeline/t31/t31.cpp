@@ -434,7 +434,7 @@ bool PipelineHandlerT31::match(DeviceEnumerator *enumerator)
 	IPACameraSensorInfo sensorInfo{};
 	if (data->sensor_->sensorInfo(&sensorInfo))
 		return false;
-	std::string tuning = data->ipa_->configurationFile(data->sensor_->model() + ".conf");
+	std::string tuning = data->ipa_->configurationFile("day.json");
 	if (data->ipa_->init({ tuning, data->sensor_->model() }, sensorInfo,
 			     data->sensor_->controls(), &data->ipaControls_) < 0)
 		return false;

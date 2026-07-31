@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include <libcamera/camera.h>
 #include <libcamera/controls.h>
@@ -32,6 +33,7 @@ public:
 	void readMetadata(libcamera::Request *request);
 
 private:
+	mutable std::mutex mutex_;
 	/* Supported controls and limits of camera. */
 	ControlInfoMap capabilities_;
 	/* Set of user modified controls. */

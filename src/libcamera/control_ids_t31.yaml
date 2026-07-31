@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (C) 2026 Bob Lobllm
+
+%YAML 1.1
+---
+vendor: t31
+controls:
+  - TuningProfile:
+      type: string
+      direction: in
+      description: |
+        Name of the complete T31 tuning profile to load. The name selects a
+        sibling <name>.json file in the trusted IPA tuning directory. Setting
+        the active name again requests a reload of that file.
+
+  - TuningProfileRequested:
+      type: string
+      direction: out
+      description: |
+        Most recently requested T31 tuning profile name.
+
+  - TuningProfileActive:
+      type: string
+      direction: out
+      description: |
+        T31 tuning profile whose complete parameter set is active for this
+        frame.
+
+  - TuningProfileState:
+      type: int32_t
+      direction: out
+      description: |
+        Runtime T31 profile transition state.
+      enum:
+        - name: TuningProfileStateIdle
+          value: 0
+          description: The requested profile is active.
+        - name: TuningProfileStateLoading
+          value: 1
+          description: The requested file is being loaded and validated.
+        - name: TuningProfileStatePending
+          value: 2
+          description: The profile is valid and awaits its activation frame.
+        - name: TuningProfileStateError
+          value: 3
+          description: The request failed; the previous profile remains active.
+
+  - TuningProfileActivationSequence:
+      type: int64_t
+      direction: out
+      description: |
+        First frame sequence for which the active profile was programmed.
+
+  - TuningProfileHash:
+      type: string
+      direction: out
+      description: |
+        Hexadecimal FNV-1a hash of the complete active JSON tuning file.

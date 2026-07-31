@@ -3,19 +3,28 @@
 /* Ingenic T31 image algorithms. */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <ctype.h>
+#include <condition_variable>
+#include <cctype>
 #include <errno.h>
-#include <fstream>
+#include <iomanip>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <linux/t31-isp.h>
 
 #include <libcamera/base/log.h>
+#include <libcamera/base/file.h>
 
 #include <libcamera/control_ids.h>
 #include <libcamera/framebuffer.h>
@@ -25,6 +34,7 @@
 #include <libcamera/ipa/t31_ipa_interface.h>
 
 #include "libcamera/internal/mapped_framebuffer.h"
+#include "libcamera/internal/yaml_parser.h"
 
 namespace libcamera {
 
@@ -32,28 +42,324 @@ LOG_DEFINE_CATEGORY(IPAT31)
 
 namespace {
 
-std::string trim(const std::string &value)
+struct T31Profile {
+	std::string name;
+	std::string hash;
+	double gammaExponent = 0.5;
+	uint32_t aeTarget = 112;
+	uint32_t aeTargetHighGain = 112;
+	uint32_t initialExposure = 1120;
+	uint32_t initialGain = 0;
+	uint32_t initialDigitalGainQ16 = 1U << 16;
+	uint32_t awbRedCalibrationQ16 = 1U << 16;
+	uint32_t awbBlueCalibrationQ16 = 1U << 16;
+	double awbPriorRed = 0.0;
+	double awbPriorBlue = 0.0;
+	std::array<double, T31_BLACK_LEVEL_CHANNELS> blackLevel{ 64, 64, 64, 64, 64 };
+	double brightness = 0.0;
+	double contrast = 1.0;
+	double saturation = 1.0;
+	std::array<double, T31_BCSH_SATURATION_POINTS> saturationCurve{ 1, 1, 1, 1 };
+	double toneToeSlope = 1.0;
+	double toneLowKnot = 0.25;
+	double toneHighKnot = 0.75;
+	double toneWhiteLevel = 1.0;
+	double denoiseStrength = 1.0;
+	double sharpness = 0.5;
+	bool sdnsGaussianBasis = false;
+	bool mdnsReferenceProfile = false;
+	bool localContrastReferenceProfile = false;
+	std::array<double, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+};
+
+bool checkKeys(const ValueNode &node, std::initializer_list<const char *> allowed,
+	       std::string *error)
 {
-	std::string::size_type first = 0;
-	while (first < value.size() &&
-	       std::isspace(static_cast<unsigned char>(value[first])))
-		++first;
-
-	std::string::size_type last = value.size();
-	while (last > first &&
-	       std::isspace(static_cast<unsigned char>(value[last - 1])))
-		--last;
-
-	return value.substr(first, last - first);
+	if (!node.isDictionary()) {
+		*error = "expected an object";
+		return false;
+	}
+	for (const auto &[key, value] : node.asDict()) {
+		(void)value;
+		if (std::find_if(allowed.begin(), allowed.end(),
+				 [key](const char *candidate) { return key == candidate; }) == allowed.end()) {
+			*error = "unknown field '" + key + "'";
+			return false;
+		}
+	}
+	return true;
 }
 
-bool parseNumber(const std::string &text, double *value)
+bool readNumber(const ValueNode &node, const char *key, double minimum,
+		double maximum, double *value, std::string *error)
 {
-	char *end = NULL;
-	const char *start = text.c_str();
-	*value = std::strtod(start, &end);
-	return end != start && trim(std::string(end)).empty() &&
-	       std::isfinite(*value);
+	auto parsed = node[key].get<double>();
+	if (!parsed || !std::isfinite(*parsed) || *parsed < minimum ||
+	    *parsed > maximum) {
+		std::ostringstream message;
+		message << "missing, non-numeric, or out-of-range field '" << key
+			<< "' (expected " << minimum << ".." << maximum << ')';
+		*error = message.str();
+		return false;
+	}
+	*value = *parsed;
+	return true;
+}
+
+bool readInteger(const ValueNode &node, const char *key, uint32_t minimum,
+		 uint32_t maximum, uint32_t *value, std::string *error)
+{
+	double parsed;
+	if (!readNumber(node, key, minimum, maximum, &parsed, error) ||
+	    std::floor(parsed) != parsed) {
+		if (error->empty())
+			*error = std::string("field '") + key + "' must be an integer";
+		return false;
+	}
+	*value = static_cast<uint32_t>(parsed);
+	return true;
+}
+
+bool readBool(const ValueNode &node, const char *key, bool *value,
+	      std::string *error)
+{
+	auto parsed = node[key].get<bool>();
+	if (!parsed) {
+		*error = std::string("missing or non-boolean field '") + key + "'";
+		return false;
+	}
+	*value = *parsed;
+	return true;
+}
+
+template<std::size_t Size>
+bool readArray(const ValueNode &node, const char *key, double minimum,
+	       double maximum, std::array<double, Size> *values,
+	       std::string *error)
+{
+	const ValueNode &list = node[key];
+	if (!list.isList() || list.size() != Size) {
+		std::ostringstream message;
+		message << "field '" << key << "' must contain exactly " << Size
+			<< " numbers";
+		*error = message.str();
+		return false;
+	}
+	for (std::size_t index = 0; index < Size; ++index) {
+		auto value = list[index].get<double>();
+		if (!value || !std::isfinite(*value) || *value < minimum ||
+		    *value > maximum) {
+			std::ostringstream message;
+			message << "field '" << key << "' element " << index
+				<< " is not in " << minimum << ".." << maximum;
+			*error = message.str();
+			return false;
+		}
+		(*values)[index] = *value;
+	}
+	return true;
+}
+
+bool validProfileName(const std::string &name)
+{
+	if (name.empty() || name.size() > 64)
+		return false;
+	return std::all_of(name.begin(), name.end(), [](unsigned char character) {
+		return std::isalnum(character) || character == '-' || character == '_';
+	});
+}
+
+std::string fileHash(File &file)
+{
+	uint64_t hash = 1469598103934665603ULL;
+	std::array<uint8_t, 4096> bytes;
+	file.seek(0);
+	for (;;) {
+		ssize_t count = file.read(bytes);
+		if (count <= 0)
+			break;
+		for (ssize_t index = 0; index < count; ++index) {
+			hash ^= bytes[index];
+			hash *= 1099511628211ULL;
+		}
+	}
+	file.seek(0);
+	std::ostringstream result;
+	result << std::hex << std::setfill('0') << std::setw(16) << hash;
+	return result.str();
+}
+
+int loadProfile(const std::string &path, const std::string &name,
+		T31Profile *profile, std::string *error)
+{
+	File file(path);
+	if (!file.open(File::OpenModeFlag::ReadOnly)) {
+		int ret = file.error();
+		*error = "cannot open file: " + std::string(strerror(-ret));
+		return ret;
+	}
+
+	T31Profile candidate;
+	candidate.name = name;
+	candidate.hash = fileHash(file);
+	std::unique_ptr<ValueNode> root = YamlParser::parse(file);
+	if (!root) {
+		*error = "JSON parse failed";
+		return -EINVAL;
+	}
+	if (!checkKeys(*root, { "version", "algorithms" }, error))
+		return -EINVAL;
+	auto version = (*root)["version"].get<uint32_t>();
+	if (!version || *version != 1) {
+		*error = "unsupported or missing schema version (expected 1)";
+		return -EINVAL;
+	}
+	const ValueNode &algorithms = (*root)["algorithms"];
+	if (!algorithms.isList()) {
+		*error = "'algorithms' must be a list";
+		return -EINVAL;
+	}
+
+	std::set<std::string> seen;
+	for (const ValueNode &entry : algorithms.asList()) {
+		if (!entry.isDictionary() || entry.size() != 1) {
+			*error = "each algorithm entry must contain exactly one named object";
+			return -EINVAL;
+		}
+		auto iterator = entry.asDict().begin();
+		auto [algorithm, data] = *iterator;
+		if (!seen.insert(algorithm).second) {
+			*error = "duplicate algorithm '" + algorithm + "'";
+			return -EINVAL;
+		}
+
+		std::string detail;
+		if (algorithm == "t31.ae") {
+			if (!checkKeys(data, { "target", "target_high_gain",
+						       "initial_exposure_lines",
+						       "initial_analogue_gain_index",
+						       "initial_digital_gain" }, &detail) ||
+			    !readInteger(data, "target", 16, 240,
+					 &candidate.aeTarget, &detail) ||
+			    !readInteger(data, "target_high_gain", 16, 240,
+					 &candidate.aeTargetHighGain, &detail) ||
+			    !readInteger(data, "initial_exposure_lines", 1, 1346,
+					 &candidate.initialExposure, &detail) ||
+			    !readInteger(data, "initial_analogue_gain_index", 0, 57,
+					 &candidate.initialGain, &detail))
+				goto invalid_algorithm;
+			double gain;
+			if (!readNumber(data, "initial_digital_gain", 1.0, 4.0,
+					&gain, &detail))
+				goto invalid_algorithm;
+			candidate.initialDigitalGainQ16 =
+				static_cast<uint32_t>(gain * 65536.0 + 0.5);
+		} else if (algorithm == "t31.awb") {
+			if (!checkKeys(data, { "red_calibration", "blue_calibration",
+						       "prior_red_gain", "prior_blue_gain" }, &detail))
+				goto invalid_algorithm;
+			double red;
+			double blue;
+			if (!readNumber(data, "red_calibration", 0.25, 4.0,
+					&red, &detail) ||
+			    !readNumber(data, "blue_calibration", 0.25, 4.0,
+					&blue, &detail) ||
+			    !readNumber(data, "prior_red_gain", 0.0, 4.0,
+					&candidate.awbPriorRed, &detail) ||
+			    !readNumber(data, "prior_blue_gain", 0.0, 4.0,
+					&candidate.awbPriorBlue, &detail))
+				goto invalid_algorithm;
+			if ((candidate.awbPriorRed != 0.0 && candidate.awbPriorRed < 0.5) ||
+			    (candidate.awbPriorBlue != 0.0 && candidate.awbPriorBlue < 0.5) ||
+			    ((candidate.awbPriorRed == 0.0) != (candidate.awbPriorBlue == 0.0))) {
+				detail = "AWB priors must both be zero or both be in 0.5..4.0";
+				goto invalid_algorithm;
+			}
+			candidate.awbRedCalibrationQ16 =
+				static_cast<uint32_t>(red * 65536.0 + 0.5);
+			candidate.awbBlueCalibrationQ16 =
+				static_cast<uint32_t>(blue * 65536.0 + 0.5);
+		} else if (algorithm == "t31.black_level") {
+			if (!checkKeys(data, { "levels" }, &detail) ||
+			    !readArray(data, "levels", 0.0, 1023.0,
+				       &candidate.blackLevel, &detail))
+				goto invalid_algorithm;
+		} else if (algorithm == "t31.gamma") {
+			if (!checkKeys(data, { "exponent" }, &detail) ||
+			    !readNumber(data, "exponent", 0.100001, 2.0,
+					&candidate.gammaExponent, &detail))
+				goto invalid_algorithm;
+		} else if (algorithm == "t31.ccm") {
+			if (!checkKeys(data, { "matrix" }, &detail) ||
+			    !readArray(data, "matrix", -8.0, 7.999999,
+				       &candidate.ccm, &detail))
+				goto invalid_algorithm;
+		} else if (algorithm == "t31.bcsh") {
+			if (!checkKeys(data, { "brightness", "contrast", "saturation",
+						       "saturation_curve" }, &detail) ||
+			    !readNumber(data, "brightness", -1.0, 1.0,
+					&candidate.brightness, &detail) ||
+			    !readNumber(data, "contrast", 0.0, 4.0,
+					&candidate.contrast, &detail) ||
+			    !readNumber(data, "saturation", 0.0, 4.0,
+					&candidate.saturation, &detail) ||
+			    !readArray(data, "saturation_curve", 0.0, 2.0,
+				       &candidate.saturationCurve, &detail))
+				goto invalid_algorithm;
+		} else if (algorithm == "t31.tone") {
+			if (!checkKeys(data, { "toe_slope", "low_knot", "high_knot",
+						       "white_level",
+						       "local_contrast_reference_profile" }, &detail) ||
+			    !readNumber(data, "toe_slope", 0.0, 4.0,
+					&candidate.toneToeSlope, &detail) ||
+			    !readNumber(data, "low_knot", 0.000001, 0.999999,
+					&candidate.toneLowKnot, &detail) ||
+			    !readNumber(data, "high_knot", 0.000001, 0.999999,
+					&candidate.toneHighKnot, &detail) ||
+			    !readNumber(data, "white_level", 0.5, 1.0,
+					&candidate.toneWhiteLevel, &detail) ||
+			    !readBool(data, "local_contrast_reference_profile",
+				      &candidate.localContrastReferenceProfile, &detail))
+				goto invalid_algorithm;
+			if (candidate.toneLowKnot >= candidate.toneHighKnot) {
+				detail = "low_knot must be less than high_knot";
+				goto invalid_algorithm;
+			}
+		} else if (algorithm == "t31.filters") {
+			if (!checkKeys(data, { "denoise_strength", "sharpness",
+						       "sdns_gaussian_basis",
+						       "mdns_reference_profile" }, &detail) ||
+			    !readNumber(data, "denoise_strength", 0.0, 1.0,
+					&candidate.denoiseStrength, &detail) ||
+			    !readNumber(data, "sharpness", 0.0, 2.0,
+					&candidate.sharpness, &detail) ||
+			    !readBool(data, "sdns_gaussian_basis",
+				      &candidate.sdnsGaussianBasis, &detail) ||
+			    !readBool(data, "mdns_reference_profile",
+				      &candidate.mdnsReferenceProfile, &detail))
+				goto invalid_algorithm;
+		} else {
+			*error = "unknown algorithm '" + algorithm + "'";
+			return -EINVAL;
+		}
+		continue;
+
+invalid_algorithm:
+		*error = algorithm + ": " + detail;
+		return -EINVAL;
+	}
+
+	static const std::set<std::string> required{
+		"t31.ae", "t31.awb", "t31.black_level", "t31.gamma",
+		"t31.ccm", "t31.bcsh", "t31.tone", "t31.filters"
+	};
+	if (seen != required) {
+		*error = "algorithms list is incomplete";
+		return -EINVAL;
+	}
+
+	*profile = std::move(candidate);
+	return 0;
 }
 
 /* GC2053 analogue-gain control values are table indices, not linear gains.
@@ -75,32 +381,22 @@ static const uint32_t gc2053GainLog2Q16[] = {
 };
 /* clang-format on */
 
-struct AeRatio {
-	uint32_t numerator;
-	uint32_t denominator;
+enum class ThreeAPhase {
+	Acquisition,
+	Tracking,
 };
 
-constexpr AeRatio boundedAeRatio(uint32_t numerator, uint32_t denominator)
-{
-	return static_cast<uint64_t>(numerator) * 5 >
-			       static_cast<uint64_t>(denominator) * 6
-		       ? AeRatio{ 6, 5 }
-	       : static_cast<uint64_t>(numerator) * 5 <
-			       static_cast<uint64_t>(denominator) * 4
-		       ? AeRatio{ 4, 5 }
-		       : AeRatio{ numerator, denominator };
-}
-
-/* In particular, low histogram bins must not truncate the upward step to 1x. */
-static_assert(boundedAeRatio(60, 1).numerator == 6 &&
-		      boundedAeRatio(60, 1).denominator == 5,
-	      "dark-frame AE ratio must retain a 20 percent upward step");
-static_assert(boundedAeRatio(60, 200).numerator == 4 &&
-		      boundedAeRatio(60, 200).denominator == 5,
-	      "bright-frame AE ratio must retain a 20 percent downward step");
-static_assert(boundedAeRatio(60, 58).numerator == 60 &&
-		      boundedAeRatio(60, 58).denominator == 58,
-	      "in-range AE ratios must not be quantized");
+constexpr uint32_t kParamsPipelineDelay = 2;
+/* SOURCE: the GPL GC2053 sensor_attr in the Ingenic T31 SDK declares both
+ * integration_time_apply_delay and again_apply_delay as two frames.  A sensor
+ * decision made from frame N is queued for N+2 by the pipeline and can first
+ * have affected statistics at N+4.
+ */
+constexpr uint32_t kGc2053ControlDelay = 2;
+constexpr uint32_t kSensorDecisionDelay =
+	kParamsPipelineDelay + kGc2053ControlDelay;
+constexpr unsigned int kAeStableFrames = 6;
+constexpr unsigned int kAwbStableUpdates = 3;
 
 /* Transitional MDNS oracle, split by the four bounded parameter families in
  * ABI v7. These 160 words were measured from the physical linear GC2053 path
@@ -219,25 +515,28 @@ static const uint32_t gc2053LocalContrastReference[] = {
 };
 /* clang-format on */
 
-uint32_t scaleGc2053Gain(uint32_t current, uint32_t numerator,
-			 uint32_t denominator)
+double gc2053Gain(uint32_t index)
+{
+	index = std::min<uint32_t>(index,
+				  sizeof(gc2053GainLog2Q16) /
+					  sizeof(gc2053GainLog2Q16[0]) - 1);
+	return std::exp2(static_cast<double>(gc2053GainLog2Q16[index]) /
+			 65536.0);
+}
+
+uint32_t scaleGc2053Gain(uint32_t current, double factor)
 {
 	current = std::min<uint32_t>(current,
 				     sizeof(gc2053GainLog2Q16) /
-						     sizeof(gc2053GainLog2Q16[0]) -
-					     1);
-	double ratio = static_cast<double>(numerator) / denominator;
-	double wanted = gc2053GainLog2Q16[current] +
-			std::log(ratio) / std::log(2.0) * 65536.0;
-	wanted = std::max(0.0, std::min(444858.0, wanted));
-
+					     sizeof(gc2053GainLog2Q16[0]) - 1);
+	double wanted = gc2053Gain(current) * factor;
 	uint32_t best = 0;
-	double bestError = std::abs(wanted - gc2053GainLog2Q16[0]);
+	double bestError = std::abs(std::log(wanted / gc2053Gain(0)));
 	for (uint32_t index = 1;
 	     index < sizeof(gc2053GainLog2Q16) /
 			     sizeof(gc2053GainLog2Q16[0]);
 	     ++index) {
-		double error = std::abs(wanted - gc2053GainLog2Q16[index]);
+		double error = std::abs(std::log(wanted / gc2053Gain(index)));
 		if (error >= bestError)
 			continue;
 		best = index;
@@ -255,7 +554,13 @@ public:
 		: exposure_(1120), gain_(0), digitalGainQ16_(1U << 16),
 		  initialExposure_(1120), initialGain_(0),
 		  initialDigitalGainQ16_(1U << 16),
-		  frameCount_(0), autoExposure_(true),
+		  frameCount_(0), autoExposure_(true), phase_(ThreeAPhase::Acquisition),
+		  aeStableFrames_(0), awbStableUpdates_(0), unstableFrames_(0),
+		  aeDecisionNotBefore_(0), awbDecisionNotBefore_(0),
+		  sensorEffectiveSequence_(0), ispEffectiveSequence_(0),
+		  aeConverged_(false), awbConverged_(false),
+		  awbStarted_(false),
+		  lastAwbError_(1.0), lastAwbConfidence_(0.0),
 		  gammaConfigured_(false), redGainQ16_(1U << 16),
 		  blueGainQ16_(1U << 16), autoWhiteBalance_(true),
 		  blackLevelConfigured_(false), ccmConfigured_(false), bcshConfigured_(false),
@@ -269,7 +574,8 @@ public:
 		  sharpness_(0.5), sdnsGaussianBasis_(false),
 		  mdnsReferenceProfile_(false), localContrastReferenceProfile_(false),
 		  awbRedCalibrationQ16_(1U << 16),
-		  awbBlueCalibrationQ16_(1U << 16)
+		  awbBlueCalibrationQ16_(1U << 16),
+		  awbPriorRed_(0.0), awbPriorBlue_(0.0)
 	{
 		for (unsigned int index = 0; index < 9; ++index)
 			ccm_[index] = index % 4 == 0 ? 1.0 : 0.0;
@@ -279,6 +585,7 @@ public:
 		for (unsigned int index = 0; index < T31_BLACK_LEVEL_CHANNELS; ++index)
 			blackLevel_[index] = 64.0;
 	}
+	~IPAT31();
 
 	int init(const IPASettings &settings,
 		 const IPACameraSensorInfo &sensorInfo,
@@ -299,6 +606,11 @@ public:
 			  uint32_t paramsBufferId) override;
 
 private:
+	void applyProfile(const T31Profile &profile, bool initial);
+	void requestProfile(const std::string &name);
+	void profileWorker();
+	void consumePendingProfile(uint32_t sequence);
+	void addProfileMetadata(ControlList *metadata, uint32_t sequence);
 	int processStatistics(const struct t31_isp_stats *stats,
 			      unsigned int paramsId, bool initial);
 
@@ -312,6 +624,19 @@ private:
 	uint32_t initialDigitalGainQ16_;
 	unsigned int frameCount_;
 	bool autoExposure_;
+	ThreeAPhase phase_;
+	unsigned int aeStableFrames_;
+	unsigned int awbStableUpdates_;
+	unsigned int unstableFrames_;
+	uint32_t aeDecisionNotBefore_;
+	uint32_t awbDecisionNotBefore_;
+	uint32_t sensorEffectiveSequence_;
+	uint32_t ispEffectiveSequence_;
+	bool aeConverged_;
+	bool awbConverged_;
+	bool awbStarted_;
+	double lastAwbError_;
+	double lastAwbConfidence_;
 	bool gammaConfigured_;
 	uint32_t redGainQ16_;
 	uint32_t blueGainQ16_;
@@ -342,9 +667,209 @@ private:
 	bool localContrastReferenceProfile_;
 	uint32_t awbRedCalibrationQ16_;
 	uint32_t awbBlueCalibrationQ16_;
+	double awbPriorRed_;
+	double awbPriorBlue_;
 	double blackLevel_[T31_BLACK_LEVEL_CHANNELS];
 	double ccm_[9];
+
+	std::string profileDirectory_;
+	std::mutex profileMutex_;
+	std::condition_variable profileCondition_;
+	std::thread profileThread_;
+	bool profileStop_ = false;
+	uint64_t profileRequestGeneration_ = 0;
+	std::optional<std::pair<uint64_t, std::string>> profileLoadRequest_;
+	std::optional<T31Profile> pendingProfile_;
+	std::string requestedProfile_ = "day";
+	std::string activeProfile_ = "day";
+	std::string activeProfileHash_;
+	std::string transitionProfile_;
+	std::string transitionProfileHash_;
+	uint32_t transitionSequence_ = 0;
+	uint32_t activationSequence_ = 0;
+	int32_t profileState_ = 0;
 };
+
+IPAT31::~IPAT31()
+{
+	{
+		std::lock_guard<std::mutex> lock(profileMutex_);
+		profileStop_ = true;
+	}
+	profileCondition_.notify_one();
+	if (profileThread_.joinable())
+		profileThread_.join();
+}
+
+void IPAT31::applyProfile(const T31Profile &profile, bool initial)
+{
+	gammaExponent_ = profile.gammaExponent;
+	aeTarget_ = profile.aeTarget;
+	aeTargetHighGain_ = profile.aeTargetHighGain;
+	initialExposure_ = profile.initialExposure;
+	initialGain_ = profile.initialGain;
+	initialDigitalGainQ16_ = profile.initialDigitalGainQ16;
+	awbRedCalibrationQ16_ = profile.awbRedCalibrationQ16;
+	awbBlueCalibrationQ16_ = profile.awbBlueCalibrationQ16;
+	awbPriorRed_ = profile.awbPriorRed;
+	awbPriorBlue_ = profile.awbPriorBlue;
+	brightness_ = profile.brightness;
+	contrast_ = profile.contrast;
+	saturation_ = profile.saturation;
+	toneToeSlope_ = profile.toneToeSlope;
+	toneLowKnot_ = profile.toneLowKnot;
+	toneHighKnot_ = profile.toneHighKnot;
+	toneWhiteLevel_ = profile.toneWhiteLevel;
+	denoiseStrength_ = profile.denoiseStrength;
+	sharpness_ = profile.sharpness;
+	sdnsGaussianBasis_ = profile.sdnsGaussianBasis;
+	mdnsReferenceProfile_ = profile.mdnsReferenceProfile;
+	localContrastReferenceProfile_ = profile.localContrastReferenceProfile;
+	std::copy(profile.blackLevel.begin(), profile.blackLevel.end(), blackLevel_);
+	std::copy(profile.saturationCurve.begin(), profile.saturationCurve.end(),
+		  saturationCurve_);
+	std::copy(profile.ccm.begin(), profile.ccm.end(), ccm_);
+
+	if (initial)
+		return;
+
+	/* A hot switch keeps the current sensor and AWB values as physically valid
+	 * seeds, but makes every profile-owned register family dirty. The next
+	 * parameter buffer is therefore one complete profile transaction rather
+	 * than a mixture of old and new block state.
+	 */
+	gammaConfigured_ = false;
+	blackLevelConfigured_ = false;
+	ccmConfigured_ = false;
+	bcshConfigured_ = false;
+	pipelineConfigured_ = false;
+	filtersConfigured_ = false;
+	phase_ = ThreeAPhase::Acquisition;
+	aeStableFrames_ = 0;
+	awbStableUpdates_ = 0;
+	unstableFrames_ = 0;
+	aeConverged_ = false;
+	awbConverged_ = false;
+	awbStarted_ = false;
+	lastAwbError_ = 1.0;
+	lastAwbConfidence_ = 0.0;
+}
+
+void IPAT31::requestProfile(const std::string &name)
+{
+	if (!validProfileName(name)) {
+		std::lock_guard<std::mutex> lock(profileMutex_);
+		requestedProfile_ = name;
+		profileState_ = controls::t31::TuningProfileStateError;
+		LOG(IPAT31, Error) << "T31_PROFILE_REJECT requested='" << name
+				   << "' reason=invalid-name active=" << activeProfile_;
+		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(profileMutex_);
+		requestedProfile_ = name;
+		++profileRequestGeneration_;
+		profileLoadRequest_ = std::make_pair(profileRequestGeneration_, name);
+		profileState_ = controls::t31::TuningProfileStateLoading;
+	}
+	profileCondition_.notify_one();
+	LOG(IPAT31, Info) << "T31_PROFILE_REQUEST requested=" << name;
+}
+
+void IPAT31::profileWorker()
+{
+	for (;;) {
+		uint64_t generation;
+		std::string name;
+		{
+			std::unique_lock<std::mutex> lock(profileMutex_);
+			profileCondition_.wait(lock, [this] {
+				return profileStop_ || profileLoadRequest_.has_value();
+			});
+			if (profileStop_)
+				return;
+			generation = profileLoadRequest_->first;
+			name = profileLoadRequest_->second;
+			profileLoadRequest_.reset();
+		}
+
+		T31Profile profile;
+		std::string error;
+		int ret = loadProfile(profileDirectory_ + '/' + name + ".json",
+				      name, &profile, &error);
+		{
+			std::lock_guard<std::mutex> lock(profileMutex_);
+			if (generation != profileRequestGeneration_)
+				continue;
+			if (ret) {
+				profileState_ = controls::t31::TuningProfileStateError;
+				LOG(IPAT31, Error)
+					<< "T31_PROFILE_REJECT requested=" << name
+					<< " reason='" << error << "' active="
+					<< activeProfile_;
+				continue;
+			}
+			pendingProfile_ = std::move(profile);
+			profileState_ = controls::t31::TuningProfileStatePending;
+		}
+		LOG(IPAT31, Info) << "T31_PROFILE_VALIDATED requested=" << name;
+	}
+}
+
+void IPAT31::consumePendingProfile(uint32_t sequence)
+{
+	std::optional<T31Profile> profile;
+	{
+		std::lock_guard<std::mutex> lock(profileMutex_);
+		if (transitionSequence_ && sequence >= transitionSequence_) {
+			activeProfile_ = transitionProfile_;
+			activeProfileHash_ = transitionProfileHash_;
+			activationSequence_ = transitionSequence_;
+			transitionSequence_ = 0;
+			if (requestedProfile_ == activeProfile_ && !profileLoadRequest_ &&
+			    !pendingProfile_)
+				profileState_ = controls::t31::TuningProfileStateIdle;
+			LOG(IPAT31, Info)
+				<< "T31_PROFILE_ACTIVE active=" << activeProfile_
+				<< " sequence=" << activationSequence_
+				<< " hash=" << activeProfileHash_;
+		}
+		if (pendingProfile_) {
+			profile = std::move(pendingProfile_);
+			pendingProfile_.reset();
+		}
+	}
+	if (!profile)
+		return;
+
+	applyProfile(*profile, false);
+	{
+		std::lock_guard<std::mutex> lock(profileMutex_);
+		transitionProfile_ = profile->name;
+		transitionProfileHash_ = profile->hash;
+		transitionSequence_ = sequence + kParamsPipelineDelay;
+		profileState_ = controls::t31::TuningProfileStatePending;
+	}
+	LOG(IPAT31, Info) << "T31_PROFILE_PROGRAM profile=" << profile->name
+			   << " target_sequence=" << sequence + kParamsPipelineDelay
+			   << " hash=" << profile->hash;
+}
+
+void IPAT31::addProfileMetadata(ControlList *metadata, uint32_t sequence)
+{
+	std::lock_guard<std::mutex> lock(profileMutex_);
+	metadata->set(controls::t31::TuningProfileRequested,
+		      std::string_view(requestedProfile_));
+	metadata->set(controls::t31::TuningProfileActive,
+		      std::string_view(activeProfile_));
+	metadata->set(controls::t31::TuningProfileState, profileState_);
+	metadata->set(controls::t31::TuningProfileActivationSequence,
+		      static_cast<int64_t>(activationSequence_));
+	metadata->set(controls::t31::TuningProfileHash,
+		      std::string_view(activeProfileHash_));
+	(void)sequence;
+}
 
 int IPAT31::init(const IPASettings &settings,
 		 [[maybe_unused]] const IPACameraSensorInfo &sensorInfo,
@@ -362,155 +887,42 @@ int IPAT31::init(const IPASettings &settings,
 			    ControlInfo{ 0.0f, 4.0f, 1.0f });
 	controlsMap.emplace(&controls::Saturation,
 			    ControlInfo{ 0.0f, 4.0f, 1.0f });
+	/* String ControlInfo ranges describe length, not lexical values. */
+	controlsMap.emplace(&controls::t31::TuningProfile,
+			    ControlInfo{ 1, 64, 3 });
 	*ipaControls = ControlInfoMap(std::move(controlsMap), controls::controls);
 	if (settings.configurationFile.empty()) {
-		LOG(IPAT31, Warning) << "No sensor tuning configuration; using generic defaults";
-		return 0;
-	}
-
-	std::ifstream file(settings.configurationFile.c_str());
-	if (!file.is_open()) {
-		LOG(IPAT31, Error) << "Cannot open tuning configuration "
-				   << settings.configurationFile;
+		LOG(IPAT31, Error) << "No T31 tuning profile";
 		return -ENOENT;
 	}
 
-	std::string line;
-	unsigned int lineNumber = 0;
-	while (std::getline(file, line)) {
-		++lineNumber;
-		std::string::size_type comment = line.find('#');
-		if (comment != std::string::npos)
-			line.erase(comment);
-		line = trim(line);
-		if (line.empty())
-			continue;
-
-		std::string::size_type separator = line.find('=');
-		if (separator == std::string::npos) {
-			LOG(IPAT31, Error) << settings.configurationFile << ':'
-					   << lineNumber << ": expected key=value";
-			return -EINVAL;
-		}
-
-		const std::string key = trim(line.substr(0, separator));
-		double value;
-		if (!parseNumber(trim(line.substr(separator + 1)), &value)) {
-			LOG(IPAT31, Error) << settings.configurationFile << ':'
-					   << lineNumber << ": invalid number";
-			return -EINVAL;
-		}
-
-		if (key == "gamma_exponent" && value > 0.1 && value <= 2.0) {
-			gammaExponent_ = value;
-		} else if (key == "ae_target" && value >= 16.0 && value <= 240.0) {
-			aeTarget_ = static_cast<uint32_t>(value + 0.5);
-		} else if (key == "ae_target_high_gain" &&
-			   value >= 16.0 && value <= 240.0) {
-			aeTargetHighGain_ = static_cast<uint32_t>(value + 0.5);
-		} else if (key == "initial_exposure_lines" &&
-			   value >= 1.0 && value <= 1346.0) {
-			initialExposure_ = static_cast<uint32_t>(value + 0.5);
-		} else if (key == "initial_analogue_gain_index" &&
-			   value >= 0.0 && value <= 57.0) {
-			initialGain_ = static_cast<uint32_t>(value + 0.5);
-		} else if (key == "initial_digital_gain" &&
-			   value >= 1.0 && value <= 4.0) {
-			initialDigitalGainQ16_ = static_cast<uint32_t>(
-				value * 65536.0 + 0.5);
-		} else if (key == "awb_red_calibration" && value >= 0.25 && value <= 4.0) {
-			awbRedCalibrationQ16_ = static_cast<uint32_t>(value * 65536.0 + 0.5);
-		} else if (key == "awb_blue_calibration" && value >= 0.25 && value <= 4.0) {
-			awbBlueCalibrationQ16_ = static_cast<uint32_t>(value * 65536.0 + 0.5);
-		} else if (key.compare(0, 12, "black_level_") == 0 &&
-			   value >= 0.0 && value <= 1023.0) {
-			static const char *names[T31_BLACK_LEVEL_CHANNELS] = {
-				"black_level_r", "black_level_gr", "black_level_gb",
-				"black_level_b", "black_level_ir"
-			};
-			unsigned int index;
-			for (index = 0; index < T31_BLACK_LEVEL_CHANNELS; ++index)
-				if (key == names[index]) {
-					blackLevel_[index] = value;
-					break;
-				}
-			if (index == T31_BLACK_LEVEL_CHANNELS) {
-				LOG(IPAT31, Error) << settings.configurationFile << ':'
-						   << lineNumber << ": unknown black-level channel: "
-						   << key;
-				return -EINVAL;
-			}
-		} else if (key == "brightness" && value >= -1.0 && value <= 1.0) {
-			brightness_ = value;
-		} else if (key == "contrast" && value >= 0.0 && value <= 4.0) {
-			contrast_ = value;
-		} else if (key == "saturation" && value >= 0.0 && value <= 4.0) {
-			saturation_ = value;
-		} else if (key.size() == 17 &&
-			   key.compare(0, 16, "saturation_curve") == 0 &&
-			   key[16] >= '0' && key[16] <= '3' &&
-			   value >= 0.0 && value <= 2.0) {
-			saturationCurve_[key[16] - '0'] = value;
-		} else if (key == "denoise_strength" && value >= 0.0 && value <= 1.0) {
-			denoiseStrength_ = value;
-		} else if (key == "sharpness" && value >= 0.0 && value <= 2.0) {
-			sharpness_ = value;
-		} else if (key == "sdns_gaussian_basis" &&
-			   (value == 0.0 || value == 1.0)) {
-			sdnsGaussianBasis_ = value != 0.0;
-		} else if (key == "mdns_reference_profile" &&
-			   (value == 0.0 || value == 1.0)) {
-			mdnsReferenceProfile_ = value != 0.0;
-		} else if (key == "local_contrast_reference_profile" &&
-			   (value == 0.0 || value == 1.0)) {
-			localContrastReferenceProfile_ = value != 0.0;
-		} else if (key == "tone_toe_slope" && value >= 0.0 && value <= 4.0) {
-			toneToeSlope_ = value;
-		} else if (key == "tone_low_knot" && value > 0.0 &&
-			   value < toneHighKnot_) {
-			toneLowKnot_ = value;
-		} else if (key == "tone_high_knot" && value > toneLowKnot_ &&
-			   value < 1.0) {
-			toneHighKnot_ = value;
-		} else if (key == "tone_white_level" && value >= 0.5 &&
-			   value <= 1.0) {
-			toneWhiteLevel_ = value;
-		} else if (key.size() == 7 && key.compare(0, 5, "ccm_m") == 0 &&
-			   key[5] >= '0' && key[5] <= '2' &&
-			   key[6] >= '0' && key[6] <= '2' &&
-			   value >= -8.0 && value < 8.0) {
-			unsigned int row = key[5] - '0';
-			unsigned int column = key[6] - '0';
-			ccm_[row * 3 + column] = value;
-		} else {
-			LOG(IPAT31, Error) << settings.configurationFile << ':'
-					   << lineNumber << ": unknown key or value out of range: "
-					   << key;
-			return -EINVAL;
-		}
+	std::string::size_type slash = settings.configurationFile.rfind('/');
+	profileDirectory_ = slash == std::string::npos ? "." :
+		settings.configurationFile.substr(0, slash);
+	std::string fileName = slash == std::string::npos ? settings.configurationFile :
+		settings.configurationFile.substr(slash + 1);
+	std::string initialName = fileName.size() > 5 &&
+		fileName.compare(fileName.size() - 5, 5, ".json") == 0 ?
+		fileName.substr(0, fileName.size() - 5) : "day";
+	T31Profile profile;
+	std::string error;
+	int ret = loadProfile(settings.configurationFile, initialName,
+			      &profile, &error);
+	if (ret) {
+		LOG(IPAT31, Error) << "Cannot load initial T31 profile "
+				   << settings.configurationFile << ": " << error;
+		return ret;
 	}
-
-	LOG(IPAT31, Info) << "Loaded " << settings.configurationFile
-			  << ": gamma exponent " << gammaExponent_
-			  << ", AE target " << aeTarget_
-			  << ", initial exposure/gain " << initialExposure_
-			  << '/' << initialGain_ << '/'
-			  << static_cast<double>(initialDigitalGainQ16_) / 65536.0
-			  << ", AWB calibration Q16 " << awbRedCalibrationQ16_
-			  << '/' << awbBlueCalibrationQ16_
-			  << ", BCS " << brightness_ << '/' << contrast_
-			  << '/' << saturation_ << ", saturation curve "
-			  << saturationCurve_[0] << '/' << saturationCurve_[1]
-			  << '/' << saturationCurve_[2] << '/'
-			  << saturationCurve_[3] << ", tone " << toneToeSlope_
-			  << '/' << toneLowKnot_ << '/' << toneHighKnot_
-			  << '/' << toneWhiteLevel_
-			  << ", denoise/sharpness " << denoiseStrength_
-			  << '/' << sharpness_ << ", SDNS Gaussian basis "
-			  << sdnsGaussianBasis_ << ", MDNS reference profile "
-			  << mdnsReferenceProfile_ << ", local-contrast reference profile "
-			  << localContrastReferenceProfile_;
+	applyProfile(profile, true);
+	requestedProfile_ = profile.name;
+	activeProfile_ = profile.name;
+	activeProfileHash_ = profile.hash;
+	profileState_ = controls::t31::TuningProfileStateIdle;
+	profileThread_ = std::thread(&IPAT31::profileWorker, this);
+	LOG(IPAT31, Info) << "T31_PROFILE_ACTIVE active=" << activeProfile_
+			   << " sequence=0 hash=" << activeProfileHash_;
 	return 0;
+
 }
 
 void IPAT31::mapBuffers(const std::vector<IPABuffer> &buffers)
@@ -556,6 +968,19 @@ int IPAT31::configure(
 	exposure_ = initialExposure_;
 	gain_ = initialGain_;
 	digitalGainQ16_ = initialDigitalGainQ16_;
+	phase_ = ThreeAPhase::Acquisition;
+	aeStableFrames_ = 0;
+	awbStableUpdates_ = 0;
+	unstableFrames_ = 0;
+	aeDecisionNotBefore_ = 0;
+	awbDecisionNotBefore_ = 0;
+	sensorEffectiveSequence_ = 0;
+	ispEffectiveSequence_ = 0;
+	aeConverged_ = false;
+	awbConverged_ = false;
+	awbStarted_ = false;
+	lastAwbError_ = 1.0;
+	lastAwbConfidence_ = 0.0;
 	gammaConfigured_ = false;
 	blackLevelConfigured_ = false;
 	ccmConfigured_ = false;
@@ -575,6 +1000,9 @@ int IPAT31::configure(
 void IPAT31::queueRequest([[maybe_unused]] uint32_t frame,
 			  const ControlList &requestControls)
 {
+	if (const auto profile =
+		    requestControls.get(controls::t31::TuningProfile))
+		requestProfile(std::string(*profile));
 	if (const auto value = requestControls.get(controls::AeEnable))
 		autoExposure_ = *value;
 	if (const auto value = requestControls.get(controls::AwbEnable))
@@ -664,10 +1092,12 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 				<< sizeof(struct t31_isp_params) << ")";
 		return -EINVAL;
 	}
+	if (!initial)
+		consumePendingProfile(stats->sequence);
 
-	/* Use a histogram mean for the first open AE loop.  It is deliberately
-	 * damped and updated every third frame; later tuning can replace this
-	 * policy without changing the kernel ABI or pipeline handler.
+	/* Acquisition uses larger corrections but waits until each sensor command
+	 * can have affected statistics. Tracking uses smaller, slower corrections.
+	 * No output frame is dropped or hidden while either phase is active.
 	 */
 	uint64_t weighted = 0;
 	uint64_t samples = 0;
@@ -688,75 +1118,57 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	highGainWeight = std::min(1.0, highGainWeight);
 	const uint32_t target = static_cast<uint32_t>(
 		aeTarget_ + (static_cast<double>(aeTargetHighGain_) - aeTarget_) * highGainWeight + 0.5);
-	ControlList metadata(controls::controls);
-	bool aeConverged = autoExposure_ &&
-			   (stats->valid & T31_STATS_VALID_AE) &&
-			   mean > target - 4 && mean < target + 4;
-	metadata.set(controls::AeState,
-		     autoExposure_ ? (aeConverged ? controls::AeStateConverged
-						  : controls::AeStateSearching)
-				   : controls::AeStateIdle);
-	metadata.set(controls::Brightness,
-		     static_cast<float>(brightnessControl_));
-	metadata.set(controls::Contrast,
-		     static_cast<float>(contrastControl_));
-	metadata.set(controls::Saturation,
-		     static_cast<float>(saturationControl_));
+	const bool aeValid = samples && (stats->valid & T31_STATS_VALID_AE);
+	const int aeError = static_cast<int>(mean) - static_cast<int>(target);
+	const unsigned int aeAbsoluteError = std::abs(aeError);
 	if (!initial)
-		metadataReady.emit(stats->sequence, metadata);
-	bool cadence = !(++frameCount_ % 3);
+		++frameCount_;
+	if (autoExposure_ && aeValid && aeAbsoluteError < 4)
+		++aeStableFrames_;
+	else
+		aeStableFrames_ = 0;
+	aeConverged_ = !autoExposure_ || aeStableFrames_ >= kAeStableFrames;
+
 	bool updateSensor = initial;
 	bool updateDigitalGain = initial;
-	if (samples && (stats->valid & T31_STATS_VALID_AE) && autoExposure_ &&
-	    cadence &&
-	    (mean <= target - 4 || mean >= target + 4)) {
-		/* Limit each correction to 20 percent. Prefer exposure time while it
-		 * remains available, then move through the sensor's discrete gain
-		 * table.
-		 */
-		AeRatio ratio = boundedAeRatio(target, std::max(mean, 1U));
-		uint32_t numerator = ratio.numerator;
-		uint32_t denominator = ratio.denominator;
-		/* Preserve the bounded ratio exactly.  Computing
-		 * denominator * 120 / 100 first truncates 1.2 to 1.0 for dark
-		 * histogram means below five.  With the daylight profile's
-		 * four-line starting exposure that made AE unable to leave its
-		 * initial state in an indoor scene.  Express the limits as the
-		 * reduced rational values 6/5 and 4/5 instead.
-		 */
-
+	const bool aeCadence = phase_ == ThreeAPhase::Acquisition ||
+			       !(frameCount_ % 3);
+	if (!initial && aeValid && autoExposure_ && aeCadence &&
+	    stats->sequence >= aeDecisionNotBefore_ && aeAbsoluteError >= 4) {
+		double ratio = static_cast<double>(target) / std::max(mean, 1U);
+		if (phase_ == ThreeAPhase::Acquisition)
+			ratio = std::max(0.25, std::min(4.0, ratio));
+		else
+			ratio = std::max(0.8, std::min(1.2, ratio));
 		uint32_t nextExposure = exposure_;
 		uint32_t nextGain = gain_;
 		uint32_t nextDigitalGainQ16 = digitalGainQ16_;
-		if (mean < target) {
-			nextExposure = std::min<uint32_t>(1346,
-							  (static_cast<uint64_t>(exposure_) * numerator +
-							   denominator / 2) /
-								  denominator);
-			if (nextExposure == exposure_ && nextExposure == 1346) {
-				nextGain = scaleGc2053Gain(gain_, numerator,
-							   denominator);
-				if (nextGain == gain_ && gain_ == 57)
-					nextDigitalGainQ16 = std::min<uint32_t>(
-						4U << 16,
-						(static_cast<uint64_t>(digitalGainQ16_) *
-							 numerator +
-						 denominator / 2) /
-							denominator);
+		double remaining = ratio;
+		if (ratio > 1.0) {
+			nextExposure = std::max<uint32_t>(1, std::min<uint32_t>(
+				1346, static_cast<uint32_t>(exposure_ * remaining + 0.5)));
+			remaining /= static_cast<double>(nextExposure) / exposure_;
+			if (remaining > 1.001) {
+				nextGain = scaleGc2053Gain(gain_, remaining);
+				remaining /= gc2053Gain(nextGain) / gc2053Gain(gain_);
 			}
-		} else if (digitalGainQ16_ > (1U << 16)) {
+			if (remaining > 1.001)
+				nextDigitalGainQ16 = std::min<uint32_t>(
+					4U << 16,
+					static_cast<uint32_t>(digitalGainQ16_ * remaining + 0.5));
+		} else {
 			nextDigitalGainQ16 = std::max<uint32_t>(
 				1U << 16,
-				(static_cast<uint64_t>(digitalGainQ16_) * numerator +
-				 denominator / 2) /
-					denominator);
-		} else if (gain_) {
-			nextGain = scaleGc2053Gain(gain_, numerator, denominator);
-		} else {
-			nextExposure = std::max<uint32_t>(1,
-							  (static_cast<uint64_t>(exposure_) * numerator +
-							   denominator / 2) /
-								  denominator);
+				static_cast<uint32_t>(digitalGainQ16_ * remaining + 0.5));
+			remaining /= static_cast<double>(nextDigitalGainQ16) /
+				     digitalGainQ16_;
+			if (remaining < 0.999) {
+				nextGain = scaleGc2053Gain(gain_, remaining);
+				remaining /= gc2053Gain(nextGain) / gc2053Gain(gain_);
+			}
+			if (remaining < 0.999)
+				nextExposure = std::max<uint32_t>(
+					1, static_cast<uint32_t>(exposure_ * remaining + 0.5));
 		}
 
 		updateSensor = updateSensor || nextExposure != exposure_ ||
@@ -766,11 +1178,37 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		exposure_ = nextExposure;
 		gain_ = nextGain;
 		digitalGainQ16_ = nextDigitalGainQ16;
+		if (updateSensor) {
+			sensorEffectiveSequence_ = stats->sequence + kSensorDecisionDelay;
+			aeDecisionNotBefore_ = sensorEffectiveSequence_;
+		} else if (updateDigitalGain) {
+			ispEffectiveSequence_ = stats->sequence + kParamsPipelineDelay;
+			aeDecisionNotBefore_ = ispEffectiveSequence_;
+		}
 	}
 
 	bool updateWhiteBalance = false;
-	if (cadence && autoWhiteBalance_ &&
-	    (stats->valid & T31_STATS_VALID_AWB)) {
+	double awbError = 1.0;
+	double awbConfidence = 0.0;
+	bool awbMeasurement = false;
+	const bool awbCadence = phase_ == ThreeAPhase::Acquisition ||
+				!(frameCount_ % 3);
+	/* The scene-relative neutral-cluster selection changes while AE is still
+	 * moving through large exposure steps. In particular, starting AWB at 210
+	 * lines while recovering from a maximum seed selected a different local
+	 * mode than the settled 166-line scene and produced a blue fixed point.
+	 * Start AWB only when the measured frame is inside the AE band, carries the
+	 * requested sensor state, and no sensor correction is still in flight.
+	 */
+	const bool awbExposureUsable = aeValid &&
+		(aeConverged_ || awbStarted_) && aeAbsoluteError < 4 &&
+		stats->sensor_exposure_lines == exposure_ &&
+		stats->sensor_analogue_gain == gain_ &&
+		stats->sequence >= aeDecisionNotBefore_;
+	const bool awbAttempt = !initial && awbCadence &&
+		stats->sequence >= awbDecisionNotBefore_ && autoWhiteBalance_ &&
+		awbExposureUsable && (stats->valid & T31_STATS_VALID_AWB);
+	if (awbAttempt) {
 		struct AwbCandidate {
 			double redGain;
 			double blueGain;
@@ -828,6 +1266,7 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			const double clusterRadius = 0.16;
 			unsigned int best = candidateCount;
 			unsigned int bestNeighbors = 0;
+			double bestPriorDistance = 1e30;
 			for (unsigned int center = 0; center < candidateCount; ++center) {
 				if (candidates[center].luma <= darkLimit ||
 				    candidates[center].luma >= clipLimit)
@@ -845,9 +1284,27 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 					    clusterRadius * clusterRadius)
 						++neighbors;
 				}
-				if (neighbors > bestNeighbors) {
+				double priorDistance = 0.0;
+				if (awbPriorRed_ > 0.0 && awbPriorBlue_ > 0.0) {
+					double dr = std::log(candidates[center].redGain /
+							     awbPriorRed_);
+					double db = std::log(candidates[center].blueGain /
+							     awbPriorBlue_);
+					priorDistance = dr * dr + db * db;
+				}
+				/* A calibrated illuminant prior resolves genuinely multimodal
+				 * scenes without fabricating a target: the chosen mode must still
+				 * contain at least four measured zones. This daylight prior is
+				 * transitional calibration debt and must later be generated from
+				 * chart captures across the supported illuminant range.
+				 */
+				bool usePrior = awbPriorRed_ > 0.0 && awbPriorBlue_ > 0.0;
+				if (neighbors >= 4 &&
+				    ((usePrior && priorDistance < bestPriorDistance) ||
+				     (!usePrior && neighbors > bestNeighbors))) {
 					bestNeighbors = neighbors;
 					best = center;
+					bestPriorDistance = priorDistance;
 				}
 			}
 
@@ -884,36 +1341,159 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 											std::exp(redLogSum / selected) * 65536.0 + 0.5)));
 				uint32_t targetBlue = std::max(minimum,
 							       std::min(maximum, static_cast<uint32_t>(
-											 std::exp(blueLogSum / selected) * 65536.0 + 0.5)));
-				/* A half-step filter settles to 98% in six updates (18 frames)
-			 * without exposing single-frame statistics noise directly.
-			 */
-				uint32_t nextRed = (redGainQ16_ + targetRed + 1) / 2;
-				uint32_t nextBlue = (blueGainQ16_ + targetBlue + 1) / 2;
+										 std::exp(blueLogSum / selected) * 65536.0 + 0.5)));
+				awbMeasurement = true;
+				awbStarted_ = true;
+				awbConfidence = static_cast<double>(selected) /
+						candidateCount;
+				if (awbPriorRed_ > 0.0 && awbPriorBlue_ > 0.0) {
+					/* Bayesian shrinkage: a small measured cluster should not
+					 * override the calibrated daylight illuminant as strongly as
+					 * a cluster covering most of the grid. The confidence is the
+					 * measured-zone fraction and therefore remains observable in
+					 * metadata/logs rather than becoming another magic switch.
+					 */
+					targetRed = static_cast<uint32_t>(
+						std::exp(awbConfidence *
+							 std::log(static_cast<double>(targetRed) / 65536.0) +
+							 (1.0 - awbConfidence) * std::log(awbPriorRed_)) *
+							65536.0 + 0.5);
+					targetBlue = static_cast<uint32_t>(
+						std::exp(awbConfidence *
+							 std::log(static_cast<double>(targetBlue) / 65536.0) +
+							 (1.0 - awbConfidence) * std::log(awbPriorBlue_)) *
+							65536.0 + 0.5);
+				}
+				awbError = std::max(
+					std::abs(std::log(static_cast<double>(targetRed) /
+							  redGainQ16_)),
+					std::abs(std::log(static_cast<double>(targetBlue) /
+							  blueGainQ16_)));
+				/* The confidence-weighted acquisition target is already
+				 * stabilized by measured support and the illuminant prior, so
+				 * acquire it directly and wait for the N+2 ISP application
+				 * point. Tracking uses a quarter-step to avoid exposing
+				 * statistics noise as color flicker.
+				 */
+				const unsigned int numerator =
+					phase_ == ThreeAPhase::Acquisition ? 4 : 1;
+				uint32_t nextRed = redGainQ16_ +
+					(static_cast<int64_t>(targetRed) - redGainQ16_) *
+						numerator / 4;
+				uint32_t nextBlue = blueGainQ16_ +
+					(static_cast<int64_t>(targetBlue) - blueGainQ16_) *
+						numerator / 4;
 
 				updateWhiteBalance = nextRed != redGainQ16_ ||
 						     nextBlue != blueGainQ16_;
 				redGainQ16_ = nextRed;
 				blueGainQ16_ = nextBlue;
+				if (awbError < 0.025 && awbConfidence >= 0.1)
+					++awbStableUpdates_;
+				else
+					awbStableUpdates_ = 0;
+				if (updateWhiteBalance) {
+					ispEffectiveSequence_ = stats->sequence +
+								kParamsPipelineDelay;
+					awbDecisionNotBefore_ = ispEffectiveSequence_;
+				}
 			}
 		}
 	}
+	if (awbAttempt && !awbMeasurement)
+		awbStableUpdates_ = 0;
+	awbConverged_ = !autoWhiteBalance_ ||
+			awbStableUpdates_ >= kAwbStableUpdates;
+
+	bool phaseChanged = false;
+	if (!initial) {
+		if (phase_ == ThreeAPhase::Acquisition && aeConverged_ &&
+		    awbConverged_) {
+			phase_ = ThreeAPhase::Tracking;
+			unstableFrames_ = 0;
+			phaseChanged = true;
+		} else if (phase_ == ThreeAPhase::Tracking) {
+			bool disturbed = (autoExposure_ && aeValid &&
+					  aeAbsoluteError > 12) ||
+					 (autoWhiteBalance_ && awbMeasurement &&
+					  awbError > 0.12);
+			unstableFrames_ = disturbed ? unstableFrames_ + 1 : 0;
+			if (unstableFrames_ >= 3) {
+				phase_ = ThreeAPhase::Acquisition;
+				aeStableFrames_ = 0;
+				awbStableUpdates_ = 0;
+				aeConverged_ = false;
+				awbConverged_ = false;
+				unstableFrames_ = 0;
+				phaseChanged = true;
+			}
+		}
+		if (phaseChanged)
+			LOG(IPAT31, Info)
+				<< "T31_3A_TRANSITION frame=" << stats->sequence
+				<< " phase=" << (phase_ == ThreeAPhase::Acquisition ?
+						 "acquisition" : "tracking");
+	}
+
+	ControlList metadata(controls::controls);
+	metadata.set(controls::AeState,
+		     autoExposure_ ? (aeConverged_ ? controls::AeStateConverged
+						   : controls::AeStateSearching)
+				   : controls::AeStateIdle);
+	if (autoWhiteBalance_)
+		metadata.set(controls::AwbLocked, awbConverged_);
+	metadata.set(controls::ColourGains, {
+		static_cast<float>(redGainQ16_) / 65536.0f,
+		static_cast<float>(blueGainQ16_) / 65536.0f,
+	});
+	metadata.set(controls::ExposureTime,
+		     static_cast<int32_t>(stats->sensor_exposure_lines *
+					  2200000000ULL / 109230000ULL));
+	metadata.set(controls::AnalogueGain,
+		     static_cast<float>(gc2053Gain(stats->sensor_analogue_gain)));
+	metadata.set(controls::Brightness,
+		     static_cast<float>(brightnessControl_));
+	metadata.set(controls::Contrast,
+		     static_cast<float>(contrastControl_));
+	metadata.set(controls::Saturation,
+		     static_cast<float>(saturationControl_));
+	addProfileMetadata(&metadata, stats->sequence);
+	if (!initial)
+		metadataReady.emit(stats->sequence, metadata);
 
 	/* Periodic settled-state telemetry must precede the no-update fast path so
 	 * physical A/B captures remain self-describing after 3A has converged.
 	 */
-	if (initial || (!initial && stats->sequence && !(stats->sequence % 30)))
-		LOG(IPAT31, Info) << "3A frame " << stats->sequence
-				  << " mean " << mean << " exposure " << exposure_
-				  << " gain index " << gain_
-				  << " digital gain "
-				  << static_cast<double>(digitalGainQ16_) / 65536.0
-				  << " AWB Q16 " << redGainQ16_ << '/'
-				  << blueGainQ16_
-				  << " gate ae=" << autoExposure_
-				  << " valid=0x" << std::hex << stats->valid
-				  << std::dec << " samples=" << samples
-				  << " cadence=" << cadence;
+	if (awbMeasurement) {
+		lastAwbError_ = awbError;
+		lastAwbConfidence_ = awbConfidence;
+	}
+	if (initial || phaseChanged || phase_ == ThreeAPhase::Acquisition ||
+	    (!initial && stats->sequence && !(stats->sequence % 30)))
+		LOG(IPAT31, Info)
+			<< "T31_3A frame=" << stats->sequence
+			<< " phase=" << (phase_ == ThreeAPhase::Acquisition ?
+					 "acquisition" : "tracking")
+			<< " ae_state=" << (aeConverged_ ? "converged" : "searching")
+			<< " awb_state=" << (awbConverged_ ? "converged" : "searching")
+			<< " mean=" << mean << " target=" << target
+			<< " ae_error=" << aeError
+			<< " exposure=" << exposure_ << " gain_index=" << gain_
+			<< " digital_gain="
+			<< static_cast<double>(digitalGainQ16_) / 65536.0
+			<< " awb_r=" << static_cast<double>(redGainQ16_) / 65536.0
+			<< " awb_b=" << static_cast<double>(blueGainQ16_) / 65536.0
+			<< " awb_error=" << lastAwbError_
+			<< " awb_confidence=" << lastAwbConfidence_
+			<< " stats_exposure=" << stats->sensor_exposure_lines
+			<< " stats_gain_index=" << stats->sensor_analogue_gain
+			<< " sensor_effective=" << sensorEffectiveSequence_
+			<< " isp_effective=" << ispEffectiveSequence_
+			<< " sensor_update=" << updateSensor
+			<< " digital_gain_update=" << updateDigitalGain
+			<< " awb_update=" << updateWhiteBalance
+			<< " awb_exposure_usable=" << awbExposureUsable
+			<< " valid=0x" << std::hex << stats->valid << std::dec;
 
 	if (!updateSensor && !updateDigitalGain && !updateWhiteBalance &&
 	    gammaConfigured_ &&
@@ -928,10 +1508,12 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	memset(params, 0, sizeof(*params));
 	params->abi_version = T31_ISP_ABI_VERSION;
 	params->size = sizeof(*params);
-	/* Sequence zero is an explicit pre-stream transaction.  The kernel
-	 * applies it as soon as the params queue starts, before video STREAMON.
+	/* Sequence zero is an explicit pre-stream transaction. The kernel caches
+	 * its sensor controls before sensor STREAMON, then applies its ISP portion
+	 * after the first VIC synchronization.
 	 */
-	params->target_sequence = initial ? 0 : stats->sequence + 2;
+	params->target_sequence = initial ? 0 :
+		stats->sequence + kParamsPipelineDelay;
 	if (updateSensor) {
 		params->update_mask |= T31_PARAMS_UPDATE_SENSOR;
 		params->sensor_exposure_lines = exposure_;
@@ -1433,7 +2015,7 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 extern "C" {
 const struct IPAModuleInfo ipaModuleInfo = {
 	IPA_MODULE_API_VERSION,
-	0,
+	1,
 	"t31",
 	"t31",
 };

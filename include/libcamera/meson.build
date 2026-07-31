@@ -39,6 +39,7 @@ controls_map = {
         'draft': 'control_ids_draft.yaml',
         'rpi/pisp': 'control_ids_rpi.yaml',
         'rpi/vc4': 'control_ids_rpi.yaml',
+        't31': 'control_ids_t31.yaml',
     },
 
     'properties': {
