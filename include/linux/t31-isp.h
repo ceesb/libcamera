@@ -11,7 +11,7 @@
 #define V4L2_META_FMT_T31_STATS  v4l2_fourcc('T', '3', 'S', 'T')
 #define V4L2_META_FMT_T31_PARAMS v4l2_fourcc('T', '3', 'P', 'R')
 
-#define T31_ISP_ABI_VERSION     11
+#define T31_ISP_ABI_VERSION     12
 #define T31_AE_HIST_BINS        256
 #define T31_AE_GRID_WIDTH       15
 #define T31_AE_GRID_HEIGHT      15
@@ -86,7 +86,8 @@ struct t31_isp_stats {
 	__u32 valid;
 	__u64 timestamp_ns;
 	__u32 sensor_exposure_lines;
-	__u32 sensor_analogue_gain;
+	/* log2(linear sensor analogue gain), Q16; unity is zero. */
+	__u32 sensor_analogue_gain_log2_q16;
 	__u32 ae_histogram[T31_AE_HIST_BINS];
 	struct t31_ae_cell ae[T31_AE_GRID_HEIGHT][T31_AE_GRID_WIDTH];
 	struct t31_awb_cell awb[T31_AWB_GRID_HEIGHT][T31_AWB_GRID_WIDTH];
@@ -342,8 +343,10 @@ struct t31_sp_params {
 
 /* The CCM is a conventional row-major RGB matrix in signed Q10. The kernel
  * converts it to the active T31 BCSH block's YUV-domain matrix; the similarly
- * named standalone CCM block is bypassed. Gains use Q16. The BCSH luma curve has
- * two 10-bit (x, y) knots and three unsigned Q10 slopes. The IPA synthesizes
+ * named standalone CCM block is bypassed. Digital and white-balance gains are
+ * linear Q16; sensor analogue gain is logarithmic as documented below. The
+ * BCSH luma curve has two 10-bit (x, y) knots and three unsigned Q10 slopes.
+ * The IPA synthesizes
  * it from tuning and standard controls; the kernel only validates and applies
  * it. The four BCSH saturation values are Q16 in the range 0..4 and use the
  * hardware's fixed, physically demonstrated threshold topology. The current
@@ -356,7 +359,8 @@ struct t31_isp_params {
 	__u32 target_sequence;
 	__u32 update_mask;
 	__u32 sensor_exposure_lines;
-	__u32 sensor_analogue_gain;
+	/* log2(linear sensor analogue gain), Q16; unity is zero. */
+	__u32 sensor_analogue_gain_log2_q16;
 	__u32 digital_gain_q16;
 	__u32 white_balance_q16[3];
 	/* RAW10-code black levels in R, Gr, Gb, B, IR order. */

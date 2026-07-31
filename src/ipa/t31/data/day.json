@@ -3,7 +3,7 @@
   "algorithms": [
     { "t31.ae": {
       "target": 60, "target_high_gain": 88,
-      "initial_exposure_lines": 4, "initial_analogue_gain_index": 0,
+      "initial_exposure_lines": 4, "initial_analogue_gain": 1.0,
       "initial_digital_gain": 1.0
     } },
     { "t31.awb": {

@@ -42,6 +42,38 @@ LOG_DEFINE_CATEGORY(IPAT31)
 
 namespace {
 
+constexpr double kGainQ16Scale = 65536.0;
+constexpr uint32_t kGc2053MinimumGainLog2Q16 = 0;
+constexpr uint32_t kGc2053MaximumGainLog2Q16 = 444858;
+constexpr uint32_t kGc2053HighGainTargetStartLog2Q16 = 399464;
+constexpr double kGc2053MaximumGain = 110.50703338299424;
+
+double linearGain(uint32_t gainLog2Q16)
+{
+	return std::exp2(static_cast<double>(gainLog2Q16) / kGainQ16Scale);
+}
+
+uint32_t gainLog2Q16(double linear)
+{
+	double encoded = std::log2(linear) * kGainQ16Scale;
+
+	return static_cast<uint32_t>(std::max(
+		static_cast<double>(kGc2053MinimumGainLog2Q16),
+		std::min(static_cast<double>(kGc2053MaximumGainLog2Q16),
+			 encoded)) + 0.5);
+}
+
+uint32_t scaleGain(uint32_t currentLog2Q16, double factor)
+{
+	double scaled = static_cast<double>(currentLog2Q16) +
+		std::log2(factor) * kGainQ16Scale;
+
+	return static_cast<uint32_t>(std::max(
+		static_cast<double>(kGc2053MinimumGainLog2Q16),
+		std::min(static_cast<double>(kGc2053MaximumGainLog2Q16),
+			 scaled)) + 0.5);
+}
+
 struct T31Profile {
 	std::string name;
 	std::string hash;
@@ -49,7 +81,7 @@ struct T31Profile {
 	uint32_t aeTarget = 112;
 	uint32_t aeTargetHighGain = 112;
 	uint32_t initialExposure = 1120;
-	uint32_t initialGain = 0;
+	uint32_t initialGainLog2Q16 = 0;
 	uint32_t initialDigitalGainQ16 = 1U << 16;
 	uint32_t awbRedCalibrationQ16 = 1U << 16;
 	uint32_t awbBlueCalibrationQ16 = 1U << 16;
@@ -237,18 +269,20 @@ int loadProfile(const std::string &path, const std::string &name,
 		if (algorithm == "t31.ae") {
 			if (!checkKeys(data, { "target", "target_high_gain",
 						       "initial_exposure_lines",
-						       "initial_analogue_gain_index",
+						       "initial_analogue_gain",
 						       "initial_digital_gain" }, &detail) ||
 			    !readInteger(data, "target", 16, 240,
 					 &candidate.aeTarget, &detail) ||
 			    !readInteger(data, "target_high_gain", 16, 240,
 					 &candidate.aeTargetHighGain, &detail) ||
 			    !readInteger(data, "initial_exposure_lines", 1, 1346,
-					 &candidate.initialExposure, &detail) ||
-			    !readInteger(data, "initial_analogue_gain_index", 0, 57,
-					 &candidate.initialGain, &detail))
+					 &candidate.initialExposure, &detail))
 				goto invalid_algorithm;
 			double gain;
+			if (!readNumber(data, "initial_analogue_gain", 1.0,
+					kGc2053MaximumGain, &gain, &detail))
+				goto invalid_algorithm;
+			candidate.initialGainLog2Q16 = gainLog2Q16(gain);
 			if (!readNumber(data, "initial_digital_gain", 1.0, 4.0,
 					&gain, &detail))
 				goto invalid_algorithm;
@@ -362,25 +396,6 @@ invalid_algorithm:
 	return 0;
 }
 
-/* GC2053 analogue-gain control values are table indices, not linear gains.
- * This is sensor control characterization from the GPL GC2053 driver, not ISP
- * image tuning.  Keeping the logarithmic transfer function here lets AE move
- * by a bounded exposure ratio instead of crawling one uneven table entry at a
- * time.
- */
-/* clang-format off */
-static const uint32_t gc2053GainLog2Q16[] = {
-	0, 5776, 11553, 17330, 23450, 29570, 36240, 42910,
-	49580, 57187, 64793, 72266, 79739, 88754, 97768, 106442,
-	115115, 122907, 130699, 138382, 146065, 154815, 163565, 171002,
-	178439, 186777, 195116, 202863, 210610, 216774, 222937, 229100,
-	236816, 244531, 252603, 260674, 268190, 275706, 283977, 292248,
-	300872, 309495, 317963, 326431, 334373, 342315, 350616, 358918,
-	366834, 374750, 382687, 390624, 399464, 408304, 416945, 421145,
-	440355, 444858,
-};
-/* clang-format on */
-
 enum class ThreeAPhase {
 	Acquisition,
 	Tracking,
@@ -400,7 +415,8 @@ constexpr unsigned int kAwbStableUpdates = 3;
 
 /* Transitional MDNS oracle, split by the four bounded parameter families in
  * ABI v7. These 160 words were measured from the physical linear GC2053 path
- * (capture 193, daylight at three integration lines / gain index 11), contain
+ * (capture 193, daylight at three integration lines / about 2.15x analogue
+ * gain), contain
  * no addresses, and are intentionally owned by the IPA
  * rather than the kernel. This is marked technical debt: tisp_mdns_* already
  * gives us names for the underlying controls, and this table must be replaced
@@ -515,44 +531,14 @@ static const uint32_t gc2053LocalContrastReference[] = {
 };
 /* clang-format on */
 
-double gc2053Gain(uint32_t index)
-{
-	index = std::min<uint32_t>(index,
-				  sizeof(gc2053GainLog2Q16) /
-					  sizeof(gc2053GainLog2Q16[0]) - 1);
-	return std::exp2(static_cast<double>(gc2053GainLog2Q16[index]) /
-			 65536.0);
-}
-
-uint32_t scaleGc2053Gain(uint32_t current, double factor)
-{
-	current = std::min<uint32_t>(current,
-				     sizeof(gc2053GainLog2Q16) /
-					     sizeof(gc2053GainLog2Q16[0]) - 1);
-	double wanted = gc2053Gain(current) * factor;
-	uint32_t best = 0;
-	double bestError = std::abs(std::log(wanted / gc2053Gain(0)));
-	for (uint32_t index = 1;
-	     index < sizeof(gc2053GainLog2Q16) /
-			     sizeof(gc2053GainLog2Q16[0]);
-	     ++index) {
-		double error = std::abs(std::log(wanted / gc2053Gain(index)));
-		if (error >= bestError)
-			continue;
-		best = index;
-		bestError = error;
-	}
-	return best;
-}
-
 } /* namespace */
 
 class IPAT31 : public ipa::t31::IPAT31Interface
 {
 public:
 	IPAT31()
-		: exposure_(1120), gain_(0), digitalGainQ16_(1U << 16),
-		  initialExposure_(1120), initialGain_(0),
+		: exposure_(1120), gainLog2Q16_(0), digitalGainQ16_(1U << 16),
+		  initialExposure_(1120), initialGainLog2Q16_(0),
 		  initialDigitalGainQ16_(1U << 16),
 		  frameCount_(0), autoExposure_(true), phase_(ThreeAPhase::Acquisition),
 		  aeStableFrames_(0), awbStableUpdates_(0), unstableFrames_(0),
@@ -617,10 +603,10 @@ private:
 	std::map<unsigned int, FrameBuffer> buffers_;
 	std::map<unsigned int, MappedFrameBuffer> mappings_;
 	uint32_t exposure_;
-	uint32_t gain_;
+	uint32_t gainLog2Q16_;
 	uint32_t digitalGainQ16_;
 	uint32_t initialExposure_;
-	uint32_t initialGain_;
+	uint32_t initialGainLog2Q16_;
 	uint32_t initialDigitalGainQ16_;
 	unsigned int frameCount_;
 	bool autoExposure_;
@@ -707,7 +693,7 @@ void IPAT31::applyProfile(const T31Profile &profile, bool initial)
 	aeTarget_ = profile.aeTarget;
 	aeTargetHighGain_ = profile.aeTargetHighGain;
 	initialExposure_ = profile.initialExposure;
-	initialGain_ = profile.initialGain;
+	initialGainLog2Q16_ = profile.initialGainLog2Q16;
 	initialDigitalGainQ16_ = profile.initialDigitalGainQ16;
 	awbRedCalibrationQ16_ = profile.awbRedCalibrationQ16;
 	awbBlueCalibrationQ16_ = profile.awbBlueCalibrationQ16;
@@ -966,7 +952,7 @@ int IPAT31::configure(
 	 */
 	frameCount_ = 0;
 	exposure_ = initialExposure_;
-	gain_ = initialGain_;
+	gainLog2Q16_ = initialGainLog2Q16_;
 	digitalGainQ16_ = initialDigitalGainQ16_;
 	phase_ = ThreeAPhase::Acquisition;
 	aeStableFrames_ = 0;
@@ -1094,6 +1080,12 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	}
 	if (!initial)
 		consumePendingProfile(stats->sequence);
+	/* V4L2 quantizes the requested physical gain to the closest row in the
+	 * sensor's sole characterized transfer table. Once that request can have
+	 * affected these statistics, use the reported applied value as AE state.
+	 */
+	if (!initial && stats->sequence >= sensorEffectiveSequence_)
+		gainLog2Q16_ = stats->sensor_analogue_gain_log2_q16;
 
 	/* Acquisition uses larger corrections but waits until each sensor command
 	 * can have affected statistics. Tracking uses smaller, slower corrections.
@@ -1113,7 +1105,11 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	 * day/night table or knowledge of the board's LED state.
 	 */
 	double highGainWeight = std::max(
-		std::max(0.0, (static_cast<double>(gain_) - 52.0) / 5.0),
+		std::max(0.0,
+			 (static_cast<double>(gainLog2Q16_) -
+			  kGc2053HighGainTargetStartLog2Q16) /
+			 (kGc2053MaximumGainLog2Q16 -
+			  kGc2053HighGainTargetStartLog2Q16)),
 		(static_cast<double>(digitalGainQ16_) / 65536.0) - 1.0);
 	highGainWeight = std::min(1.0, highGainWeight);
 	const uint32_t target = static_cast<uint32_t>(
@@ -1141,7 +1137,7 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		else
 			ratio = std::max(0.8, std::min(1.2, ratio));
 		uint32_t nextExposure = exposure_;
-		uint32_t nextGain = gain_;
+		uint32_t nextGainLog2Q16 = gainLog2Q16_;
 		uint32_t nextDigitalGainQ16 = digitalGainQ16_;
 		double remaining = ratio;
 		if (ratio > 1.0) {
@@ -1149,8 +1145,9 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 				1346, static_cast<uint32_t>(exposure_ * remaining + 0.5)));
 			remaining /= static_cast<double>(nextExposure) / exposure_;
 			if (remaining > 1.001) {
-				nextGain = scaleGc2053Gain(gain_, remaining);
-				remaining /= gc2053Gain(nextGain) / gc2053Gain(gain_);
+				nextGainLog2Q16 = scaleGain(gainLog2Q16_, remaining);
+				remaining /= linearGain(nextGainLog2Q16) /
+					     linearGain(gainLog2Q16_);
 			}
 			if (remaining > 1.001)
 				nextDigitalGainQ16 = std::min<uint32_t>(
@@ -1163,8 +1160,9 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			remaining /= static_cast<double>(nextDigitalGainQ16) /
 				     digitalGainQ16_;
 			if (remaining < 0.999) {
-				nextGain = scaleGc2053Gain(gain_, remaining);
-				remaining /= gc2053Gain(nextGain) / gc2053Gain(gain_);
+				nextGainLog2Q16 = scaleGain(gainLog2Q16_, remaining);
+				remaining /= linearGain(nextGainLog2Q16) /
+					     linearGain(gainLog2Q16_);
 			}
 			if (remaining < 0.999)
 				nextExposure = std::max<uint32_t>(
@@ -1172,11 +1170,11 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		}
 
 		updateSensor = updateSensor || nextExposure != exposure_ ||
-			       nextGain != gain_;
+			       nextGainLog2Q16 != gainLog2Q16_;
 		updateDigitalGain = updateDigitalGain ||
 				    nextDigitalGainQ16 != digitalGainQ16_;
 		exposure_ = nextExposure;
-		gain_ = nextGain;
+		gainLog2Q16_ = nextGainLog2Q16;
 		digitalGainQ16_ = nextDigitalGainQ16;
 		if (updateSensor) {
 			sensorEffectiveSequence_ = stats->sequence + kSensorDecisionDelay;
@@ -1203,7 +1201,7 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	const bool awbExposureUsable = aeValid &&
 		(aeConverged_ || awbStarted_) && aeAbsoluteError < 4 &&
 		stats->sensor_exposure_lines == exposure_ &&
-		stats->sensor_analogue_gain == gain_ &&
+		stats->sensor_analogue_gain_log2_q16 == gainLog2Q16_ &&
 		stats->sequence >= aeDecisionNotBefore_;
 	const bool awbAttempt = !initial && awbCadence &&
 		stats->sequence >= awbDecisionNotBefore_ && autoWhiteBalance_ &&
@@ -1450,7 +1448,8 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		     static_cast<int32_t>(stats->sensor_exposure_lines *
 					  2200000000ULL / 109230000ULL));
 	metadata.set(controls::AnalogueGain,
-		     static_cast<float>(gc2053Gain(stats->sensor_analogue_gain)));
+		     static_cast<float>(linearGain(
+			     stats->sensor_analogue_gain_log2_q16)));
 	metadata.set(controls::Brightness,
 		     static_cast<float>(brightnessControl_));
 	metadata.set(controls::Contrast,
@@ -1478,7 +1477,8 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			<< " awb_state=" << (awbConverged_ ? "converged" : "searching")
 			<< " mean=" << mean << " target=" << target
 			<< " ae_error=" << aeError
-			<< " exposure=" << exposure_ << " gain_index=" << gain_
+			<< " exposure=" << exposure_ << " gain="
+			<< linearGain(gainLog2Q16_)
 			<< " digital_gain="
 			<< static_cast<double>(digitalGainQ16_) / 65536.0
 			<< " awb_r=" << static_cast<double>(redGainQ16_) / 65536.0
@@ -1486,7 +1486,8 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			<< " awb_error=" << lastAwbError_
 			<< " awb_confidence=" << lastAwbConfidence_
 			<< " stats_exposure=" << stats->sensor_exposure_lines
-			<< " stats_gain_index=" << stats->sensor_analogue_gain
+			<< " stats_gain="
+			<< linearGain(stats->sensor_analogue_gain_log2_q16)
 			<< " sensor_effective=" << sensorEffectiveSequence_
 			<< " isp_effective=" << ispEffectiveSequence_
 			<< " sensor_update=" << updateSensor
@@ -1517,7 +1518,7 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	if (updateSensor) {
 		params->update_mask |= T31_PARAMS_UPDATE_SENSOR;
 		params->sensor_exposure_lines = exposure_;
-		params->sensor_analogue_gain = gain_;
+		params->sensor_analogue_gain_log2_q16 = gainLog2Q16_;
 	}
 	if (updateDigitalGain) {
 		params->update_mask |= T31_PARAMS_UPDATE_DIGITAL_GAIN;
@@ -1860,7 +1861,8 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			 * three thresholds follow a noise-sigma envelope, while spatial and
 			 * edge weights decrease as that envelope widens. These continuous
 			 * curves reproduce the measured full-strength endpoint without a
-			 * gain-index table or retained tuning payload. Capture 195 rejected
+			 * discrete sensor-gain table or retained tuning payload. Capture 195
+			 * rejected
 			 * transplanting the vendor's capture-193 packed YDNS endpoint: without
 			 * the rest of its coupled pipeline it increased temporal noise.
 			 */
