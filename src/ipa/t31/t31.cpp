@@ -98,6 +98,11 @@ struct T31Profile {
 	double toneWhiteLevel = 1.0;
 	double denoiseStrength = 1.0;
 	double sharpness = 0.5;
+	double lensShadingStrength = 0.0;
+	double defectCorrectionStrength = 0.0;
+	double rawDenoiseStrength = 0.0;
+	double demosaicStrength = 1.0;
+	double specialPixelDenoiseStrength = 0.0;
 	bool sdnsGaussianBasis = false;
 	bool mdnsReferenceProfile = false;
 	bool localContrastReferenceProfile = false;
@@ -361,12 +366,27 @@ int loadProfile(const std::string &path, const std::string &name,
 			}
 		} else if (algorithm == "t31.filters") {
 			if (!checkKeys(data, { "denoise_strength", "sharpness",
+						       "lens_shading_strength",
+						       "defect_correction_strength",
+						       "raw_denoise_strength",
+						       "demosaic_strength",
+						       "special_pixel_denoise_strength",
 						       "sdns_gaussian_basis",
 						       "mdns_reference_profile" }, &detail) ||
 			    !readNumber(data, "denoise_strength", 0.0, 1.0,
 					&candidate.denoiseStrength, &detail) ||
 			    !readNumber(data, "sharpness", 0.0, 2.0,
 					&candidate.sharpness, &detail) ||
+			    !readNumber(data, "lens_shading_strength", 0.0, 1.0,
+					&candidate.lensShadingStrength, &detail) ||
+			    !readNumber(data, "defect_correction_strength", 0.0, 1.0,
+					&candidate.defectCorrectionStrength, &detail) ||
+			    !readNumber(data, "raw_denoise_strength", 0.0, 1.0,
+					&candidate.rawDenoiseStrength, &detail) ||
+			    !readNumber(data, "demosaic_strength", 0.0, 2.0,
+					&candidate.demosaicStrength, &detail) ||
+			    !readNumber(data, "special_pixel_denoise_strength", 0.0, 1.0,
+					&candidate.specialPixelDenoiseStrength, &detail) ||
 			    !readBool(data, "sdns_gaussian_basis",
 				      &candidate.sdnsGaussianBasis, &detail) ||
 			    !readBool(data, "mdns_reference_profile",
@@ -557,7 +577,10 @@ public:
 		  toneLowKnot_(0.25), toneHighKnot_(0.75), toneWhiteLevel_(1.0),
 		  brightnessControl_(0.0), contrastControl_(1.0),
 		  saturationControl_(1.0), denoiseStrength_(1.0),
-		  sharpness_(0.5), sdnsGaussianBasis_(false),
+		  sharpness_(0.5), lensShadingStrength_(0.0),
+		  defectCorrectionStrength_(0.0), rawDenoiseStrength_(0.0),
+		  demosaicStrength_(1.0), specialPixelDenoiseStrength_(0.0),
+		  sdnsGaussianBasis_(false),
 		  mdnsReferenceProfile_(false), localContrastReferenceProfile_(false),
 		  awbRedCalibrationQ16_(1U << 16),
 		  awbBlueCalibrationQ16_(1U << 16),
@@ -648,6 +671,11 @@ private:
 	double saturationControl_;
 	double denoiseStrength_;
 	double sharpness_;
+	double lensShadingStrength_;
+	double defectCorrectionStrength_;
+	double rawDenoiseStrength_;
+	double demosaicStrength_;
+	double specialPixelDenoiseStrength_;
 	bool sdnsGaussianBasis_;
 	bool mdnsReferenceProfile_;
 	bool localContrastReferenceProfile_;
@@ -708,6 +736,11 @@ void IPAT31::applyProfile(const T31Profile &profile, bool initial)
 	toneWhiteLevel_ = profile.toneWhiteLevel;
 	denoiseStrength_ = profile.denoiseStrength;
 	sharpness_ = profile.sharpness;
+	lensShadingStrength_ = profile.lensShadingStrength;
+	defectCorrectionStrength_ = profile.defectCorrectionStrength;
+	rawDenoiseStrength_ = profile.rawDenoiseStrength;
+	demosaicStrength_ = profile.demosaicStrength;
+	specialPixelDenoiseStrength_ = profile.specialPixelDenoiseStrength;
 	sdnsGaussianBasis_ = profile.sdnsGaussianBasis;
 	mdnsReferenceProfile_ = profile.mdnsReferenceProfile;
 	localContrastReferenceProfile_ = profile.localContrastReferenceProfile;
@@ -1643,31 +1676,170 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		};
 		std::copy(std::begin(csc), std::end(csc), params->csc.matrix_q10);
 
-		/* Independently synthesized directional special-pixel baseline. These
-		 * round values map one-for-one to tisp_dmsc_sp_d_par_cfg and deliberately
-		 * live in the IPA until a scene/noise model replaces them.
+		/* The hardware mesh is fixed at 41 by 31 samples. Generate a radial
+		 * polynomial in Q1.11; strength zero is a unity mesh and is useful for
+		 * proving the table transaction without changing image shading. A later
+		 * calibration tool can fit the same normalized polynomial coefficients
+		 * from flat-field captures without changing this ABI.
+		 */
+		params->lsc.enabled = 1;
+		params->lsc.x_step = 48;
+		params->lsc.y_step = 36;
+		for (unsigned int channel = 0; channel < T31_LSC_CHANNELS; ++channel) {
+			for (unsigned int row = 0; row < T31_LSC_ROWS; ++row) {
+				double y = (static_cast<double>(row) -
+					    (T31_LSC_ROWS - 1) / 2.0) /
+					   ((T31_LSC_ROWS - 1) / 2.0);
+
+				for (unsigned int column = 0;
+				     column < T31_LSC_COLUMNS; ++column) {
+					double x = (static_cast<double>(column) -
+						    (T31_LSC_COLUMNS - 1) / 2.0) /
+						   ((T31_LSC_COLUMNS - 1) / 2.0);
+					double radius2 = std::min(1.0, x * x + y * y);
+					double colorScale = channel == 1 ? 0.94 : 1.0;
+					double correction = 1.0 + lensShadingStrength_ *
+						0.25 * colorScale * radius2;
+
+					params->lsc.gain[channel][row][column] =
+						static_cast<uint16_t>(
+							std::min(4095.0, correction * 2048.0) + 0.5);
+				}
+			}
+		}
+
+		/* Complete demosaic transaction. The interpolation and anti-alias
+		 * controls are a symmetric, bounded baseline; the weight curves are
+		 * generated as piecewise decay functions. Several scalar endpoints are
+		 * deliberately marked tuning debt: they were selected to match the
+		 * physically proven operating range of the vendor driver, but are named
+		 * IPA policy rather than retained packed register words.
 		 */
 		params->dmsc.enabled = 1;
+		params->dmsc.output_option = 0;
+		params->dmsc.upsample_enabled = 1;
+		params->dmsc.upsample_mode = 200;
+		params->dmsc.upsample_shift = 40;
+		params->dmsc.upsample_strength = static_cast<uint16_t>(
+			50.0 * demosaicStrength_ + 0.5);
+		params->dmsc.upsample_threshold = 5;
+		params->dmsc.alias_mode = 56;
+		params->dmsc.alias_metric = 10;
+		params->dmsc.alias_gradient = 255;
+		params->dmsc.alias_direction_threshold = 100;
+		params->dmsc.alias_strength = static_cast<uint16_t>(
+			150.0 * demosaicStrength_ + 0.5);
+		params->dmsc.alias_threshold[0] = 140;
+		params->dmsc.alias_threshold[1] = 1000;
+		params->dmsc.horizontal_vertical_threshold = 100;
+		params->dmsc.horizontal_vertical_strength = static_cast<uint16_t>(
+			100.0 * demosaicStrength_ + 0.5);
+		params->dmsc.horizontal_vertical_limit = 100;
+		params->dmsc.horizontal_vertical_slope = 127;
+		params->dmsc.anti_alias_threshold = 100;
+		params->dmsc.anti_alias_strength = static_cast<uint16_t>(
+			100.0 * demosaicStrength_ + 0.5);
+		params->dmsc.anti_alias_limit = 100;
+		params->dmsc.anti_alias_slope = 127;
+		params->dmsc.combined_threshold = 30;
+		params->dmsc.combined_strength = static_cast<uint16_t>(
+			300.0 * demosaicStrength_ + 0.5);
+		params->dmsc.combined_limit = 100;
+		params->dmsc.normal_alias_threshold = 255;
+		params->dmsc.normal_mode = 64;
+		params->dmsc.normal_direction = 4;
 		params->dmsc.mode = 8;
-		params->dmsc.neighborhood_threshold = 10;
-		params->dmsc.white_strength = 32;
-		params->dmsc.black_strength = 32;
-		params->dmsc.secondary_white_strength = 192;
-		params->dmsc.secondary_black_strength = 192;
+		params->dmsc.neighborhood_threshold = 12;
+		params->dmsc.white_strength = 30;
+		params->dmsc.black_strength = 40;
+		params->dmsc.secondary_white_strength = 200;
+		params->dmsc.secondary_black_strength = 200;
 		params->dmsc.bright_threshold = 4095;
 		params->dmsc.dark_threshold = 0;
 		params->dmsc.white_slope_numerator = 1;
 		params->dmsc.white_slope_denominator = 0;
 		params->dmsc.black_slope_numerator = 1;
 		params->dmsc.black_slope_denominator = 0;
-		params->dmsc.edge_limit = 63;
+		params->dmsc.edge_limit = 60;
 		params->dmsc.v2_window5_threshold = 4095;
-		params->dmsc.flat_threshold = 4;
-		params->dmsc.flat_transition = 64;
-		params->dmsc.flat_strength = 16;
-		params->dmsc.overexposure_strength = 64;
+		params->dmsc.flat_threshold = 5;
+		params->dmsc.flat_transition = 72;
+		params->dmsc.flat_strength = 20;
+		params->dmsc.overexposure_strength = 62;
+		params->dmsc.nondirectional_mode = 8;
+		params->dmsc.nondirectional_weight_option = 8;
+		params->dmsc.nondirectional_white_strength = 30;
+		params->dmsc.nondirectional_black_strength = 40;
+		params->dmsc.nondirectional_secondary_white_strength = 40;
+		params->dmsc.nondirectional_secondary_black_strength = 40;
+		params->dmsc.nondirectional_bright_threshold = 4095;
+		params->dmsc.nondirectional_white_slope = 1;
+		params->dmsc.nondirectional_black_slope = 1;
+		params->dmsc.nondirectional_v1_v2_mode = 1;
+		params->dmsc.nondirectional_v1_v2_option = 1;
+		const uint8_t nondirectionalV1V2[] = { 16, 6, 1, 0, 0, 2, 3, 3 };
+		std::copy(std::begin(nondirectionalV1V2),
+			  std::end(nondirectionalV1V2),
+			  params->dmsc.nondirectional_v1_v2_coefficient);
+		params->dmsc.nondirectional_standard_strength = 20;
+		params->dmsc.nondirectional_standard_threshold = 200;
+		params->dmsc.nondirectional_standard_control = 36;
+		params->dmsc.nondirectional_flat_strength = 10;
+		params->dmsc.nondirectional_flat_threshold = 40;
+		params->dmsc.nondirectional_overexposure_strength = 36;
+		params->dmsc.nondirectional_overexposure_control = 3;
+		params->dmsc.special_alias_threshold = 255;
+		params->dmsc.rgb_alias_direction_threshold = 100;
+		params->dmsc.rgb_alias_strength = static_cast<uint16_t>(
+			23.0 * demosaicStrength_ + 0.5);
+		params->dmsc.rgb_alias_mode = 255;
+		params->dmsc.false_color_t1_threshold = 50;
+		params->dmsc.false_color_t1_strength = 0;
+		params->dmsc.false_color_t2_strength = 0;
+		params->dmsc.false_color_t3_strength = 0;
+		params->dmsc.false_color_alias_strength = 55;
+		params->dmsc.false_color_curve_limit = 255;
+		params->dmsc.false_color_threshold_base = 20;
+		params->dmsc.false_color_threshold_step1 = 100;
+		params->dmsc.false_color_threshold_step2 = 200;
+		params->dmsc.false_color_threshold_step3 = 700;
+		params->dmsc.false_color_threshold_step4 = 1200;
+		params->dmsc.false_color_transition_slope = 0x73e;
+		params->dmsc.false_color_transition_control = 0xfa0;
+		params->dmsc.false_color_mode = 32;
+		params->dmsc.false_color_control = 0;
+		params->dmsc.false_color_luma_strength = 770;
+		params->dmsc.false_color_luma_threshold = 32;
+		params->dmsc.deir_enabled = 0;
+		params->dmsc.deir_rgb_ir_threshold = 10;
+		params->dmsc.deir_rgb_ir_slope = 4000;
+		params->dmsc.deir_ir_threshold = 10;
+		params->dmsc.deir_ir_slope = 4000;
+		params->dmsc.deir_fusion_strength = 0;
+		params->dmsc.deir_fusion_threshold = 800;
+		params->dmsc.deir_fusion_control = 10;
+		params->dmsc.awb_gain_q10[0] = 1024;
+		params->dmsc.awb_gain_q10[1] = 1024;
+		for (unsigned int index = 0;
+		     index < T31_DMSC_WEIGHT_PROFILE_POINTS; ++index) {
+			unsigned int directionalWhite = index < 10 ? 32 :
+				index < 13 ? 16 : index < 16 ? 12 :
+				index < 18 ? 10 : index < 20 ? 8 : 2;
+			unsigned int directionalBlack = index < 10 ? 32 :
+				index < 14 ? 16 : index < 16 ? 12 :
+				index < 18 ? 10 : index < 20 ? 8 : 2;
+			unsigned int nondirectional = index < 4 ? 32 :
+				index < 7 ? 16 : index < 9 ? 8 :
+				index < 11 ? 2 : index == 11 ? 1 : 0;
+
+			params->dmsc.directional_white_weight[index] = directionalWhite;
+			params->dmsc.directional_black_weight[index] = directionalBlack;
+			params->dmsc.nondirectional_white_weight[index] = nondirectional;
+			params->dmsc.nondirectional_black_weight[index] = nondirectional;
+		}
 		params->update_mask |= T31_PARAMS_UPDATE_STATISTICS |
-				       T31_PARAMS_UPDATE_CSC | T31_PARAMS_UPDATE_DMSC;
+				       T31_PARAMS_UPDATE_CSC | T31_PARAMS_UPDATE_LSC |
+				       T31_PARAMS_UPDATE_DMSC;
 		pipelineConfigured_ = true;
 	}
 	if (!bcshConfigured_) {
@@ -1726,6 +1898,121 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 		 * userspace. The kernel ABI carries named, unpacked fields and the
 		 * driver only validates and encodes them into MMIO registers.
 		 */
+		/* DPC thresholds follow a simple signal-independent outlier model. The
+		 * current strength controls the distance between the flat and defect
+		 * decisions; CTR is explicitly disabled until a motion/noise estimator
+		 * can supply it. These are bounded algorithm outputs, not a copied table.
+		 */
+		if (defectCorrectionStrength_ > 0.0) {
+			double dpc = defectCorrectionStrength_;
+
+			params->dpc.enabled = 1;
+			params->dpc.static_mode = 1;
+			params->dpc.static_threshold_shift = 4;
+			params->dpc.static_window = 2;
+			params->dpc.static_cluster_limit = 2;
+			std::fill(std::begin(params->dpc.dynamic_mode),
+				  std::end(params->dpc.dynamic_mode), 1);
+			params->dpc.m2_pattern_level = static_cast<uint8_t>(
+				1.0 + 2.0 * dpc + 0.5);
+			params->dpc.correction_mode = 1;
+			params->dpc.correction_order = 1;
+			params->dpc.correction_blend = 8;
+			params->dpc.correction_limit = 63;
+			params->dpc.shared_mode = 1;
+			params->dpc.shared_threshold_shift = 4;
+			params->dpc.shared_order = 1;
+			params->dpc.shared_limit = 63;
+			params->dpc.m3_mode = 1;
+			params->dpc.m3_neighbor_limit = 8;
+			params->dpc.m3_cluster_limit = 4;
+			params->dpc.m1_flat_threshold = static_cast<uint16_t>(
+				120.0 - 30.0 * dpc + 0.5);
+			params->dpc.m1_defect_threshold = static_cast<uint16_t>(
+				360.0 - 80.0 * dpc + 0.5);
+			params->dpc.m1_adjustment = static_cast<uint16_t>(8.0 * dpc + 0.5);
+			params->dpc.m2_low_threshold = params->dpc.m1_flat_threshold + 10;
+			params->dpc.m2_high_threshold = params->dpc.m1_defect_threshold + 40;
+			for (unsigned int direction = 0;
+			     direction < T31_DPC_M2_DIRECTIONS; ++direction) {
+				for (unsigned int pattern = 0;
+				     pattern < T31_DPC_M2_PATTERNS; ++pattern)
+					params->dpc.m2_threshold[direction][pattern] =
+						static_cast<uint16_t>(420 + direction * 40 +
+								      pattern * 40);
+			}
+			params->dpc.m2_adjustment = params->dpc.m1_adjustment;
+			params->dpc.m2_limit_low = 64;
+			params->dpc.m2_limit_high = 1023;
+			params->dpc.m3_flat_threshold = static_cast<uint16_t>(
+				60.0 - 20.0 * dpc + 0.5);
+			params->dpc.m3_defect_threshold = static_cast<uint16_t>(
+				380.0 - 80.0 * dpc + 0.5);
+			params->dpc.m3_adjustment = params->dpc.m1_adjustment;
+			params->dpc.correction_aux_low = 64;
+			params->dpc.correction_aux_high = 1023;
+		}
+
+		/* RAW denoise uses the current AWB gains for its pre-demosaic channel
+		 * normalization. Noise curves are monotone square-root envelopes. Zero
+		 * strength deliberately bypasses RDNS, allowing clean isolation against
+		 * the existing spatial/temporal denoise stages.
+		 */
+		if (rawDenoiseStrength_ > 0.0) {
+			double rdns = rawDenoiseStrength_;
+			auto q6Gain = [](uint32_t gainQ16) {
+				return static_cast<uint16_t>(std::min<uint32_t>(
+					0xffff, (gainQ16 + 512) >> 10));
+			};
+			auto q6Inverse = [](uint32_t gainQ16) {
+				uint64_t numerator = static_cast<uint64_t>(64) << 16;
+
+				return static_cast<uint16_t>(std::min<uint64_t>(
+					0xffff, (numerator + gainQ16 / 2) / gainQ16));
+			};
+
+			params->rdns.enabled = 1;
+			params->rdns.gray_mode = 3;
+			params->rdns.green_mode = 3;
+			params->rdns.red_blue_mode = 3;
+			params->rdns.saturation_mode = 3;
+			params->rdns.overexposure_mode = 3;
+			params->rdns.output_option = 0;
+			params->rdns.awb_gain_q6[0] = q6Gain(redGainQ16_);
+			params->rdns.awb_gain_q6[1] = q6Gain(blueGainQ16_);
+			params->rdns.awb_inverse_gain_q6[0] = q6Inverse(redGainQ16_);
+			params->rdns.awb_inverse_gain_q6[1] = q6Inverse(blueGainQ16_);
+			params->rdns.overexposure_count = 25;
+			params->rdns.gray_strength = static_cast<uint16_t>(64.0 * rdns + 0.5);
+			params->rdns.slope_low = 63;
+			params->rdns.slope_high = 63;
+			params->rdns.gray_standard_threshold = static_cast<uint16_t>(
+				20.0 + 20.0 * rdns + 0.5);
+			params->rdns.texture_base_threshold = static_cast<uint16_t>(
+				10.0 + 20.0 * rdns + 0.5);
+			params->rdns.saturation_threshold = 4095;
+			params->rdns.overexposure_threshold = 4095;
+			params->rdns.texture_green_threshold = static_cast<uint16_t>(
+				4.0 + 8.0 * rdns + 0.5);
+			params->rdns.texture_red_blue_threshold =
+				params->rdns.texture_green_threshold;
+			for (unsigned int index = 0;
+			     index < T31_RDNS_GRAY_PROFILE_POINTS; ++index)
+				params->rdns.gray_profile[index] = static_cast<uint16_t>(
+					rdns * 8.0 * std::sqrt(index + 1.0) + 0.5);
+			for (unsigned int index = 0;
+			     index < T31_RDNS_PROFILE_POINTS; ++index) {
+				uint16_t noise = static_cast<uint16_t>(
+					rdns * 12.0 * std::sqrt(index + 1.0) + 0.5);
+
+				params->rdns.texture_profile[index] = noise;
+				params->rdns.luma_profile[index] = noise;
+				params->rdns.standard_profile[index] = noise;
+			}
+			params->rdns.strength_limit_control = static_cast<uint16_t>(
+				128.0 * rdns + 0.5);
+			params->rdns.moving_texture_threshold = 64;
+		}
 		if (denoiseStrength_ > 0.0) {
 			/* The T31 SDNS Gaussian engine uses sixteen piecewise rows. Generate
 			 * a smooth reciprocal-square basis rather than retaining the vendor
@@ -1857,6 +2144,97 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 					params->sdns.hline_ramp[index] = index + 1;
 			}
 
+			/* The SDNS internal special-pixel sub-bank is independently
+			 * selectable. The scalar endpoint below is technical debt: it is the
+			 * state written by the named tisp_sdns_sp_* writers and read back from
+			 * a running vendor stack on the physical GC2053 target. The weight
+			 * curves are reconstructed from a piecewise rule instead of retaining
+			 * a register blob. A profile strength scales those curves while zero
+			 * bypasses the bank and preserves the validated default image.
+			 */
+			if (specialPixelDenoiseStrength_ > 0.0) {
+				double special = specialPixelDenoiseStrength_;
+
+				params->sdns.special_pixel_enabled = 1;
+				params->sdns.special_standard_enable = 1;
+				params->sdns.special_segment_option = 1;
+				params->sdns.special_uu_parameter = 0;
+				params->sdns.special_uu_threshold = 10;
+				params->sdns.special_uu_strength = 0;
+				params->sdns.special_uu_aux_limit = 255;
+				params->sdns.special_uu_aux_option = 0;
+				params->sdns.special_moving_uu_threshold = 10;
+				params->sdns.special_moving_uu_strength = 0;
+				params->sdns.special_directional_sigma_slope = 8;
+				params->sdns.special_directional_window5_threshold = 20;
+				params->sdns.special_directional_limit = 63;
+				params->sdns.special_directional_flat_option = 0;
+				for (unsigned int index = 0; index < 4; ++index) {
+					params->sdns.special_moving_weight[index] =
+						static_cast<uint8_t>((8.0 - index * 2.0) * special + 0.5);
+				}
+				params->sdns.special_directional_white_limit[0] = 8191;
+				params->sdns.special_directional_white_limit[1] = 0;
+				params->sdns.special_directional_black_limit[0] = 8191;
+				params->sdns.special_directional_black_limit[1] = 0;
+				params->sdns.special_directional_luma_limit[0] = 200;
+				params->sdns.special_directional_luma_limit[1] = 255;
+				params->sdns.special_directional_flat_threshold = 0;
+				params->sdns.special_directional_flat_strength = 0;
+				params->sdns.special_directional_flat_limit = 200;
+				params->sdns.special_directional_flat_transition = 511;
+				params->sdns.special_nondirectional_v1_v2_coefficient[2] = 2;
+				params->sdns.special_nondirectional_v1_v2_coefficient[3] = 3;
+				params->sdns.special_nondirectional_v1_v2_coefficient[4] = 3;
+				params->sdns.special_nondirectional_weight_option[0] = 16;
+				params->sdns.special_nondirectional_weight_option[1] = 6;
+				params->sdns.special_nondirectional_weight_option[2] = 1;
+				params->sdns.special_nondirectional_white_limit[0] = 8191;
+				params->sdns.special_nondirectional_white_limit[1] = 0;
+				params->sdns.special_nondirectional_black_limit[0] = 8191;
+				params->sdns.special_nondirectional_black_limit[1] = 63;
+				params->sdns.special_nondirectional_standard_threshold = 0;
+				params->sdns.special_nondirectional_standard_strength = 0;
+				params->sdns.special_nondirectional_low_limit = 0;
+				params->sdns.special_nondirectional_high_limit = 200;
+				params->sdns.special_nondirectional_flat_option = 0;
+				params->sdns.special_nondirectional_flat_low_limit = 255;
+				params->sdns.special_nondirectional_flat_high_limit = 200;
+				params->sdns.special_nondirectional_flat_threshold = 0;
+				params->sdns.special_nondirectional_flat_limit = 0;
+				params->sdns.special_nondirectional_flat_strength = 0;
+				params->sdns.special_nondirectional_strength_shift = 3;
+				for (unsigned int index = 0;
+				     index < T31_SDNS_SP_WEIGHT_PROFILE_POINTS; ++index) {
+					unsigned int endpoint;
+
+					if (index < 3)
+						endpoint = 32;
+					else if (index < 5)
+						endpoint = 28;
+					else if (index < 7)
+						endpoint = 26;
+					else if (index == 7)
+						endpoint = 24;
+					else if (index < 17)
+						endpoint = 22 - (index - 8) * 2;
+					else
+						endpoint = 0;
+					uint8_t weight = static_cast<uint8_t>(
+						special * endpoint + 0.5);
+
+					params->sdns.special_directional_white_weight[index] = weight;
+					params->sdns.special_directional_black_weight[index] = weight;
+					params->sdns.special_nondirectional_white_weight[index] = weight;
+					params->sdns.special_nondirectional_black_weight[index] = weight;
+				}
+				/* The vendor directional-white curve has one isolated zero at
+				 * sample 13. Preserve that physically verified exception until
+				 * its algorithmic purpose is understood.
+				 */
+				params->sdns.special_directional_white_weight[13] = 0;
+			}
+
 			/* A/B captures 037..041 isolated the low-light YDNS response. The
 			 * three thresholds follow a noise-sigma envelope, while spatial and
 			 * edge weights decrease as that envelope widens. These continuous
@@ -1981,6 +2359,8 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			       sizeof(gc2053LocalContrastReference));
 		}
 		params->update_mask |= T31_PARAMS_UPDATE_SDNS |
+				       T31_PARAMS_UPDATE_DPC |
+				       T31_PARAMS_UPDATE_RDNS |
 				       T31_PARAMS_UPDATE_DENOISE |
 				       T31_PARAMS_UPDATE_SHARPEN |
 				       T31_PARAMS_UPDATE_MDNS |

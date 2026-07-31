@@ -28,6 +28,10 @@
     } },
     { "t31.filters": {
       "denoise_strength": 1.0, "sharpness": 1.10,
+      "lens_shading_strength": 0.0,
+      "defect_correction_strength": 0.0,
+      "raw_denoise_strength": 0.0, "demosaic_strength": 1.0,
+      "special_pixel_denoise_strength": 0.0,
       "sdns_gaussian_basis": false, "mdns_reference_profile": false
     } }
   ]

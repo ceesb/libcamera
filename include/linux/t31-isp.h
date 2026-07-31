@@ -11,7 +11,7 @@
 #define V4L2_META_FMT_T31_STATS  v4l2_fourcc('T', '3', 'S', 'T')
 #define V4L2_META_FMT_T31_PARAMS v4l2_fourcc('T', '3', 'P', 'R')
 
-#define T31_ISP_ABI_VERSION     12
+#define T31_ISP_ABI_VERSION     13
 #define T31_AE_HIST_BINS        256
 #define T31_AE_GRID_WIDTH       15
 #define T31_AE_GRID_HEIGHT      15
@@ -23,6 +23,15 @@
 #define T31_LSC_ROWS            31
 #define T31_LSC_COLUMNS         41
 #define T31_LSC_CHANNELS        3
+#define T31_DPC_NOISE_PROFILE_POINTS 16
+#define T31_DPC_M2_DIRECTIONS    2
+#define T31_DPC_M2_PATTERNS      4
+#define T31_RDNS_GRAY_PROFILE_POINTS 8
+#define T31_RDNS_PROFILE_POINTS 16
+#define T31_DMSC_UU_PROFILE_POINTS 16
+#define T31_DMSC_SIGMA_PROFILE_POINTS 16
+#define T31_DMSC_WEIGHT_PROFILE_POINTS 22
+#define T31_DMSC_DEIR_PROFILE_POINTS 8
 #define T31_BCSH_CURVE_POINTS   2
 #define T31_BCSH_CURVE_SLOPES   3
 #define T31_BCSH_SATURATION_POINTS 4
@@ -39,6 +48,8 @@
 #define T31_SDNS_GAUSSIAN_POINTS  \
 	(T31_SDNS_GAUSSIAN_ROWS * T31_SDNS_GAUSSIAN_SEGMENTS)
 #define T31_SDNS_HLINE_POINTS     16
+#define T31_SDNS_SP_UU_PROFILE_POINTS 16
+#define T31_SDNS_SP_WEIGHT_PROFILE_POINTS 22
 #define T31_MDNS_Y_3D_WORDS       77
 #define T31_MDNS_Y_2D_WORDS       24
 #define T31_MDNS_C_3D_WORDS       28
@@ -110,6 +121,109 @@ struct t31_isp_stats {
 #define T31_PARAMS_UPDATE_STATISTICS     (1U << 13)
 #define T31_PARAMS_UPDATE_CSC            (1U << 14)
 #define T31_PARAMS_UPDATE_DMSC           (1U << 15)
+#define T31_PARAMS_UPDATE_DPC            (1U << 16)
+#define T31_PARAMS_UPDATE_RDNS           (1U << 17)
+
+/* The T31 LSC RAM is a fixed 31x41 mesh. Gains are unsigned Q1.11 and each
+ * register lane packs two adjacent columns; the kernel owns that packing and
+ * the sparse table commit. Mesh geometry and gains remain userspace policy.
+ */
+struct t31_lsc_params {
+	__u8 enabled;
+	__u8 reserved0;
+	__u16 x_step;
+	__u16 y_step;
+	__u16 reserved1;
+	__u16 gain[T31_LSC_CHANNELS][T31_LSC_ROWS][T31_LSC_COLUMNS];
+};
+
+/* Defect-pixel correction. Threshold names follow tisp_dpc_d_m[123] and the
+ * CTR profile writers. Userspace supplies raw thresholds plus the black/noise
+ * adjustment; the driver derives the non-negative adjusted register bank.
+ */
+struct t31_dpc_params {
+	__u8 enabled;
+	__u8 static_mode;
+	__u8 static_threshold_shift;
+	__u8 static_window;
+	__u8 static_cluster_limit;
+	__u8 dynamic_mode[4];
+	__u8 m2_pattern_level;
+	__u8 correction_mode;
+	__u8 correction_order;
+	__u8 correction_blend;
+	__u8 correction_limit;
+	__u8 shared_mode;
+	__u8 shared_threshold_shift;
+	__u8 shared_order;
+	__u8 shared_limit;
+	__u8 m3_mode;
+	__u8 m3_neighbor_limit;
+	__u8 m3_cluster_limit;
+	__u8 reserved0;
+	__u16 m1_flat_threshold;
+	__u16 m1_defect_threshold;
+	__u16 m1_adjustment;
+	__u16 m2_low_threshold;
+	__u16 m2_high_threshold;
+	__u16 m2_threshold[T31_DPC_M2_DIRECTIONS][T31_DPC_M2_PATTERNS];
+	__u16 m2_adjustment;
+	__u16 m2_limit_low;
+	__u16 m2_limit_high;
+	__u16 m3_flat_threshold;
+	__u16 m3_defect_threshold;
+	__u16 m3_adjustment;
+	__u16 correction_aux_low;
+	__u16 correction_aux_high;
+	__u8 correction_aux_mode;
+	__u8 reserved1;
+	__u16 ctr_control;
+	__u16 ctr_strength;
+	__u8 ctr_motion_mode;
+	__u8 ctr_motion_window;
+	__u16 ctr_motion_threshold;
+	__u8 ctr_aux_mode;
+	__u8 ctr_aux_window;
+	__u16 ctr_aux_threshold;
+	__u16 ctr_edge_low_threshold;
+	__u16 ctr_edge_high_threshold;
+	__u8 ctr_motion_profile[T31_DPC_NOISE_PROFILE_POINTS];
+	__u8 ctr_static_profile[T31_DPC_NOISE_PROFILE_POINTS];
+};
+
+/* RAW denoise operates before demosaic. The four fixed-size arrays are noise
+ * curves, not register images; the kernel packs adjacent 16-bit points.
+ */
+struct t31_rdns_params {
+	__u8 enabled;
+	__u8 gray_mode;
+	__u8 green_mode;
+	__u8 red_blue_mode;
+	__u8 saturation_mode;
+	__u8 overexposure_mode;
+	__u8 output_option;
+	__u8 reserved0;
+	__u16 awb_gain_q6[2];
+	__u16 awb_inverse_gain_q6[2];
+	__u16 overexposure_count;
+	__u16 gray_strength;
+	__u16 slope_low;
+	__u16 slope_high;
+	__u16 gray_standard_threshold;
+	__u16 texture_base_threshold;
+	__u16 saturation_threshold;
+	__u16 overexposure_threshold;
+	__u16 flat_green_threshold;
+	__u16 texture_green_threshold;
+	__u16 flat_red_blue_threshold;
+	__u16 texture_red_blue_threshold;
+	__u16 gray_profile[T31_RDNS_GRAY_PROFILE_POINTS];
+	__u16 texture_profile[T31_RDNS_PROFILE_POINTS];
+	__u16 luma_profile[T31_RDNS_PROFILE_POINTS];
+	__u16 standard_profile[T31_RDNS_PROFILE_POINTS];
+	__u16 strength_limit_control;
+	__u16 moving_texture_threshold;
+};
 
 /* Measurement policy is userspace-owned. The driver turns these bounded
  * fields into the three statistic engines' register formats while retaining
@@ -180,13 +294,62 @@ struct t31_csc_params {
 	__u16 matrix_reserved;
 };
 
-/* The currently required directional special-pixel demosaic group, expressed
- * as the named quantities recovered from tisp_dmsc_sp_d_par_cfg. Userspace may
- * replace this initial mathematical baseline without changing kernel code.
+/* Complete DMSC tuning state. The fixed-size arrays are named noise/weight or
+ * de-iridescence curves recovered from the corresponding tisp_dmsc_* writers;
+ * they cannot address MMIO outside DMSC. Several option fields remain
+ * provisional hardware terminology, but no opaque register words cross ABI.
  */
 struct t31_dmsc_params {
 	__u8 enabled;
+	__u8 output_option;
+	__u8 upsample_enabled;
+	__u8 upsample_mode;
+	__u8 upsample_direction;
+	__u8 upsample_shift;
+	__u8 alias_mode;
+	__u8 alias_metric;
+	__u8 alias_gradient;
+	__u8 directional_hv_mode;
+	__u8 directional_aa_mode;
+	__u8 directional_combined_mode;
+	__u8 normal_mode;
+	__u8 normal_blend;
+	__u8 normal_direction;
+	__u8 reserved0;
+	__u16 upsample_strength;
+	__u16 upsample_threshold;
+	__u16 alias_direction_threshold;
+	__u16 alias_adjustment;
+	__u16 alias_strength;
+	__u16 alias_threshold[2];
+	__u16 upsample_noise_profile[T31_DMSC_UU_PROFILE_POINTS];
+	__u8 directional_sigma_profile[T31_DMSC_SIGMA_PROFILE_POINTS];
+	__u8 directional_white_weight[T31_DMSC_WEIGHT_PROFILE_POINTS];
+	__u8 directional_black_weight[T31_DMSC_WEIGHT_PROFILE_POINTS];
+	__u8 nondirectional_white_weight[T31_DMSC_WEIGHT_PROFILE_POINTS];
+	__u8 nondirectional_black_weight[T31_DMSC_WEIGHT_PROFILE_POINTS];
+	__u16 direction_threshold;
+	__u16 horizontal_vertical_threshold;
+	__u16 horizontal_vertical_strength;
+	__u16 anti_alias_threshold;
+	__u16 anti_alias_strength;
+	__u16 combined_threshold;
+	__u16 combined_strength;
+	__u8 horizontal_vertical_limit;
+	__u8 horizontal_vertical_slope;
+	__u8 anti_alias_limit;
+	__u8 anti_alias_slope;
+	__u8 combined_limit;
+	__u8 combined_slope;
+	__u16 normal_alias_threshold;
+	__u16 normal_strength;
 	__u8 mode;
+	__u8 nondirectional_mode;
+	__u8 nondirectional_segment_option;
+	__u8 nondirectional_edge_option;
+	__u8 nondirectional_weight_option;
+	__u8 nondirectional_pattern;
+	__u8 reserved2[3];
 	__u16 neighborhood_threshold;
 	__u16 white_strength;
 	__u16 black_strength;
@@ -204,6 +367,65 @@ struct t31_dmsc_params {
 	__u16 flat_transition;
 	__u16 flat_strength;
 	__u16 overexposure_strength;
+	__u16 nondirectional_white_strength;
+	__u16 nondirectional_black_strength;
+	__u16 nondirectional_secondary_white_strength;
+	__u16 nondirectional_secondary_black_strength;
+	__u16 nondirectional_bright_threshold;
+	__u16 nondirectional_dark_threshold;
+	__u16 nondirectional_white_slope;
+	__u16 nondirectional_black_slope;
+	__u8 nondirectional_v1_v2_mode;
+	__u8 nondirectional_v1_v2_option;
+	__u8 nondirectional_v1_v2_coefficient[8];
+	__u16 nondirectional_standard_strength;
+	__u16 nondirectional_standard_threshold;
+	__u8 nondirectional_standard_control;
+	__u8 nondirectional_overexposure_control;
+	__u8 nondirectional_overexposure_mode;
+	__u8 reserved3;
+	__u16 nondirectional_flat_strength;
+	__u16 nondirectional_flat_threshold;
+	__u16 nondirectional_overexposure_strength;
+	__u16 special_alias_threshold;
+	__u16 special_alias_option;
+	__u16 rgb_alias_direction_threshold;
+	__u16 rgb_alias_strength;
+	__u8 rgb_alias_mode;
+	__u8 rgb_alias_limit;
+	__u16 false_color_t1_threshold;
+	__u16 false_color_t1_strength;
+	__u16 false_color_t2_strength;
+	__u16 false_color_t3_strength;
+	__u16 false_color_alias_strength;
+	__u16 false_color_curve_limit;
+	__u16 false_color_threshold_base;
+	__u16 false_color_threshold_step1;
+	__u16 false_color_threshold_step2;
+	__u16 false_color_threshold_step3;
+	__u16 false_color_threshold_step4;
+	__u16 false_color_transition_slope;
+	__u16 false_color_transition_control;
+	__u8 false_color_mode;
+	__u8 false_color_control;
+	__u16 false_color_luma_strength;
+	__u16 false_color_luma_threshold;
+	__u8 deir_enabled;
+	__u8 deir_overexposure_enabled;
+	__u16 deir_rgb_ir_threshold;
+	__u16 deir_rgb_ir_slope;
+	__u16 deir_ir_threshold;
+	__u16 deir_ir_slope;
+	__u16 deir_fusion_strength;
+	__u16 deir_fusion_threshold;
+	__u16 deir_fusion_control;
+	__u16 awb_gain_q10[2];
+	__u16 deir_profile[3][T31_DMSC_DEIR_PROFILE_POINTS];
+	__u16 directional_noise_threshold;
+	__u16 nondirectional_noise_threshold;
+	__u8 directional_noise_option;
+	__u8 nondirectional_noise_option;
+	__u16 reserved1;
 };
 
 /* ADR/defog policy is owned by userspace. The register layout is fixed in the
@@ -249,10 +471,9 @@ struct t31_ydns_params {
 	__u8 reserved[2];
 };
 
-/* Spatial-denoise fields recovered from the named tisp_sdns_* writers. ABI v6
- * includes the invariant Gaussian breakpoint/slope basis and horizontal-line
- * ramp. The gain-dependent internal special-pixel bank remains intentionally
- * absent until its policy is generated from an open sensor-noise model.
+/* Spatial-denoise fields recovered from the named tisp_sdns_* writers. The
+ * local special-pixel bank is represented as scalar decisions and five named
+ * noise curves; the kernel no longer supplies a forced-zero policy.
  */
 struct t31_sdns_params {
 	__u8 enabled;
@@ -292,6 +513,53 @@ struct t31_sdns_params {
 	__u16 gaussian_x[T31_SDNS_GAUSSIAN_POINTS];
 	__u16 gaussian_k[T31_SDNS_GAUSSIAN_POINTS];
 	__u8 hline_ramp[T31_SDNS_HLINE_POINTS];
+	__u8 special_pixel_enabled;
+	__u8 special_standard_enable;
+	__u8 special_segment_option;
+	__u8 special_uu_parameter;
+	__u16 special_uu_threshold;
+	__u16 special_uu_strength;
+	__u8 special_uu_aux_limit;
+	__u8 special_uu_aux_option;
+	__u16 special_moving_uu_threshold;
+	__u16 special_moving_uu_strength;
+	__u8 special_moving_weight[4];
+	__u8 special_directional_sigma_slope;
+	__u8 special_directional_window5_threshold;
+	__u8 special_directional_limit;
+	__u8 special_directional_flat_option;
+	__u16 special_directional_white_strength[4];
+	__u16 special_directional_black_strength[4];
+	__u16 special_directional_white_limit[2];
+	__u16 special_directional_black_limit[2];
+	__u16 special_directional_luma_limit[2];
+	__u16 special_directional_flat_threshold;
+	__u16 special_directional_flat_strength;
+	__u16 special_directional_flat_limit;
+	__u16 special_directional_flat_transition;
+	__u8 special_nondirectional_v1_v2_coefficient[5];
+	__u8 special_nondirectional_weight_option[3];
+	__u16 special_nondirectional_white_strength[4];
+	__u16 special_nondirectional_black_strength[4];
+	__u16 special_nondirectional_white_limit[2];
+	__u16 special_nondirectional_black_limit[2];
+	__u16 special_nondirectional_standard_threshold;
+	__u8 special_nondirectional_standard_strength;
+	__u8 special_nondirectional_low_limit;
+	__u8 special_nondirectional_high_limit;
+	__u8 special_nondirectional_flat_option;
+	__u8 special_nondirectional_flat_low_limit;
+	__u8 special_nondirectional_flat_high_limit;
+	__u16 special_nondirectional_flat_threshold;
+	__u16 special_nondirectional_flat_limit;
+	__u16 special_nondirectional_flat_strength;
+	__u8 special_nondirectional_strength_shift;
+	__u8 special_reserved[3];
+	__u8 special_uu_noise_profile[T31_SDNS_SP_UU_PROFILE_POINTS];
+	__u8 special_directional_white_weight[T31_SDNS_SP_WEIGHT_PROFILE_POINTS];
+	__u8 special_directional_black_weight[T31_SDNS_SP_WEIGHT_PROFILE_POINTS];
+	__u8 special_nondirectional_white_weight[T31_SDNS_SP_WEIGHT_PROFILE_POINTS];
+	__u8 special_nondirectional_black_weight[T31_SDNS_SP_WEIGHT_PROFILE_POINTS];
 };
 
 /* Complete, unpacked Y-sharpen/SP bank. These names follow the
@@ -368,7 +636,7 @@ struct t31_isp_params {
 	__u16 black_level_reserved;
 	__s16 ccm_q10[9];
 	__u16 gamma[T31_GAMMA_ENTRIES];
-	__u16 lsc[T31_LSC_CHANNELS][T31_LSC_ROWS][T31_LSC_COLUMNS];
+	struct t31_lsc_params lsc;
 	__u16 bcsh_curve_x[T31_BCSH_CURVE_POINTS];
 	__u16 bcsh_curve_y[T31_BCSH_CURVE_POINTS];
 	__u16 bcsh_curve_slope_q10[T31_BCSH_CURVE_SLOPES];
@@ -378,6 +646,8 @@ struct t31_isp_params {
 	__u32 saturation_q16[T31_BCSH_SATURATION_POINTS];
 	__s32 hue_q16;
 	struct t31_statistics_params statistics;
+	struct t31_dpc_params dpc;
+	struct t31_rdns_params rdns;
 	struct t31_csc_params csc;
 	struct t31_dmsc_params dmsc;
 	struct t31_local_contrast_params local_contrast;
