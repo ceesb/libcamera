@@ -42,10 +42,20 @@ public:
 			return nullptr;
 
 		auto proxy = [&]() -> std::unique_ptr<T> {
+#if HAVE_IPA_PUBKEY
 			if (isSignatureValid(m))
 				return std::make_unique<typename T::Threaded>(m, cm_);
 			else
 				return std::make_unique<typename T::Isolated>(m, cm_);
+#else
+			/*
+			 * This image only builds the in-tree T31 IPA and installs it in a
+			 * root-owned directory.  With IPA signing disabled, keep that IPA
+			 * in-process instead of requiring namespaces and IPC solely to
+			 * isolate our own code.
+			 */
+			return std::make_unique<typename T::Threaded>(m, cm_);
+#endif
 		}();
 
 		if (!proxy->isValid()) {
