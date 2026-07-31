@@ -11,7 +11,7 @@
 #define V4L2_META_FMT_T31_STATS  v4l2_fourcc('T', '3', 'S', 'T')
 #define V4L2_META_FMT_T31_PARAMS v4l2_fourcc('T', '3', 'P', 'R')
 
-#define T31_ISP_ABI_VERSION     13
+#define T31_ISP_ABI_VERSION     14
 #define T31_AE_HIST_BINS        256
 #define T31_AE_GRID_WIDTH       15
 #define T31_AE_GRID_HEIGHT      15
@@ -50,11 +50,32 @@
 #define T31_SDNS_HLINE_POINTS     16
 #define T31_SDNS_SP_UU_PROFILE_POINTS 16
 #define T31_SDNS_SP_WEIGHT_PROFILE_POINTS 22
-#define T31_MDNS_Y_3D_WORDS       77
-#define T31_MDNS_Y_2D_WORDS       24
-#define T31_MDNS_C_3D_WORDS       28
-#define T31_MDNS_C_2D_WORDS       31
-#define T31_LOCAL_CONTRAST_WORDS   572
+#define T31_MDNS_FULL_QUADRANTS     3
+#define T31_MDNS_QUADRANT_WORDS     6
+#define T31_MDNS_LAST_QUADRANT_WORDS 4
+#define T31_MDNS_REFERENCE_BANKS    4
+#define T31_MDNS_REFERENCE_WORDS    4
+#define T31_MDNS_FUSION_WORDS       4
+#define T31_DEFOG_GRID_Y_WORDS      6
+#define T31_DEFOG_GRID_X_WORDS     10
+#define T31_DEFOG_CENTER3_POINTS    24
+#define T31_DEFOG_CENTER5_POINTS    31
+#define T31_DEFOG_WEIGHT_POINTS     32
+#define T31_DEFOG_BLOCK_COLUMNS    18
+#define T31_DEFOG_BLOCK_ROWS       10
+#define T31_DEFOG_BLOCKS \
+	(T31_DEFOG_BLOCK_COLUMNS * T31_DEFOG_BLOCK_ROWS)
+#define T31_ADR_GRID_WORDS          7
+#define T31_ADR_BLOCK_COLUMNS       6
+#define T31_ADR_BLOCK_ROWS          4
+#define T31_ADR_BLOCKS \
+	(T31_ADR_BLOCK_COLUMNS * T31_ADR_BLOCK_ROWS)
+#define T31_ADR_MAP_POINTS         11
+#define T31_ADR_CENTER_WORDS       16
+#define T31_ADR_WEIGHT_WORDS       24
+#define T31_ADR_COC_CURVES          5
+#define T31_ADR_COC_POINTS         12
+#define T31_ADR_COC_ADJUST_POINTS   5
 #define T31_STATS_GRID_MAX_CELLS    15
 #define T31_AF_FIR_WORDS             3
 #define T31_AF_IIR_WORDS             4
@@ -428,34 +449,189 @@ struct t31_dmsc_params {
 	__u16 reserved1;
 };
 
-/* ADR/defog policy is owned by userspace. The register layout is fixed in the
- * driver, while these words are generated or selected by the IPA and cannot
- * redirect DMA or address unrelated ISP blocks.
- */
-struct t31_local_contrast_params {
-	__u8 enabled;
-	__u8 reserved[3];
-	__u32 word_count;
-	__u32 words[T31_LOCAL_CONTRAST_WORDS];
+struct t31_defog_block_params {
+	__u8 transmission;
+	__u8 airlight_blue;
+	__u8 airlight_green;
+	__u8 airlight_red;
 };
 
-/* Temporal/spatial motion denoise. The four parameter-family boundaries and
- * the top-level controls are understood, but most packed fields inside the
- * families are not typed yet. Carrying bounded tuning words is deliberate ABI
- * v7 technical debt: userspace owns all policy while the kernel owns history
- * memory, DMA addresses and the atomic enable transaction. Replace each array
- * with named fields as its writer semantics are recovered from tisp_mdns_*.
+/* Named hardware-domain products of the userspace local-tone/atmospheric
+ * model. Arrays below are real grids, kernels, curves or LUTs, never a flat
+ * register replay. The driver owns geometry validation, packing, DMA and the
+ * ADR/defog enable transaction.
+ */
+struct t31_local_contrast_params {
+	__u8 adr_enabled;
+	__u8 defog_enabled;
+	__u8 temporal_smoothing;
+	__u8 reserved0;
+	__u32 defog_grid_y[T31_DEFOG_GRID_Y_WORDS];
+	__u32 defog_grid_x[T31_DEFOG_GRID_X_WORDS];
+	__u16 defog_center3_distance[T31_DEFOG_CENTER3_POINTS];
+	__u16 defog_center5_distance[T31_DEFOG_CENTER5_POINTS];
+	__u8 defog_weight02[T31_DEFOG_WEIGHT_POINTS];
+	__u8 defog_weight20[T31_DEFOG_WEIGHT_POINTS];
+	__u8 defog_weight21[T31_DEFOG_WEIGHT_POINTS];
+	__u8 defog_weight12[T31_DEFOG_WEIGHT_POINTS];
+	__u8 defog_weight22[T31_DEFOG_WEIGHT_POINTS];
+	__u32 defog_main_control[3];
+	__u32 defog_base_control[3];
+	__u32 defog_local_contrast_s_control[4];
+	__u32 defog_local_contrast_v_control[3];
+	__u32 defog_chroma_s_control[3];
+	__u32 defog_chroma_v_control[3];
+	__u32 defog_dark_level1_control[3];
+	__u32 defog_dark_level2_control[3];
+	__u32 defog_fpga_parameters;
+	struct t31_defog_block_params defog_block[T31_DEFOG_BLOCKS];
+	__u32 adr_grid_size;
+	__u32 adr_grid_geometry[T31_ADR_GRID_WORDS];
+	__u32 adr_stat_crop[2];
+	__u32 adr_min_knee_y[6];
+	__u32 adr_ctc_knee_y[5];
+	/* One monotone 11-point tone curve for each 6x4 statistic block. */
+	__u16 adr_map_knee_y[T31_ADR_BLOCKS][T31_ADR_MAP_POINTS];
+	__u32 adr_control;
+	__u32 adr_static_control[3];
+	__u32 adr_center_distance[T31_ADR_CENTER_WORDS];
+	__u32 adr_ctc_knee_x[5];
+	__u32 adr_ctc_map_control[4];
+	__u32 adr_map_knee_x[6];
+	__u32 adr_map_control[3];
+	__u32 adr_weight_lut[T31_ADR_WEIGHT_WORDS];
+	__u32 adr_weight22_lut[8];
+	__u32 adr_weight21_lut[8];
+	__u32 adr_min_knee_x[6];
+	__u32 adr_min_control[3];
+	/* Five power-law contrast curves followed by two scalar adjustment
+	 * families and the four byte-wide mode selectors at 0x4444.
+	 */
+	__u16 adr_coc_knee_y[T31_ADR_COC_CURVES][T31_ADR_COC_POINTS];
+	__u16 adr_coc_adjust_primary[T31_ADR_COC_ADJUST_POINTS];
+	__u16 adr_coc_adjust_secondary[T31_ADR_COC_ADJUST_POINTS];
+	__u8 adr_coc_adjust_mode[4];
+	__u32 adr_hist_diff[2];
+};
+
+struct t31_mdns_y_3d_params {
+	__u32 quadrant[T31_MDNS_FULL_QUADRANTS][T31_MDNS_QUADRANT_WORDS];
+	__u32 last_quadrant[T31_MDNS_LAST_QUADRANT_WORDS];
+	__u32 history_enable;
+	__u32 history_compare[2];
+	__u32 history_threshold[2];
+	__u32 history_reserved;
+	__u32 corner_geometry;
+	__u32 corner_adjust;
+	__u32 edge_control;
+	__u32 edge_weight[2];
+	__u32 edge_threshold[2];
+	__u32 luma_control;
+	__u32 luma_weight[2];
+	__u32 luma_threshold[2];
+	__u32 distance_control;
+	__u32 distance_weight[2];
+	__u32 distance_threshold[2];
+	__u32 activity_control;
+	__u32 activity_weight[2];
+	__u32 activity_threshold[2];
+	__u32 sad_control;
+	__u32 sad_weight[2];
+	__u32 sad_threshold;
+	__u32 stationary_reference[T31_MDNS_REFERENCE_BANKS]
+				 [T31_MDNS_REFERENCE_WORDS];
+	__u32 pseudo_noise_reference[T31_MDNS_REFERENCE_WORDS];
+	__u32 reference_control;
+	__u32 reference_bounds;
+	__u32 reference_increase;
+};
+
+struct t31_mdns_y_2d_params {
+	__u32 current_bilateral_control;
+	__u32 current_bilateral_weight;
+	__u32 reference_bilateral_control;
+	__u32 reference_bilateral_weight;
+	__u32 spatial_fusion_control;
+	__u32 current_spatial_fusion[T31_MDNS_FUSION_WORDS];
+	__u32 reference_spatial_fusion[T31_MDNS_FUSION_WORDS];
+	__u32 current_edge_threshold;
+	__u32 current_edge_weight;
+	__u32 current_reference_weight;
+	__u32 reference_edge_threshold;
+	__u32 reference_edge_weight;
+	__u32 final_fusion_control;
+	__u32 final_fusion_weight[T31_MDNS_FUSION_WORDS];
+	__u32 contrast_strength;
+};
+
+struct t31_mdns_c_3d_params {
+	__u32 corner_adjust;
+	__u32 edge_control;
+	__u32 edge_weight[2];
+	__u32 edge_threshold[2];
+	__u32 luma_control;
+	__u32 luma_weight[2];
+	__u32 luma_threshold[2];
+	__u32 distance_control;
+	__u32 distance_weight[2];
+	__u32 distance_threshold[2];
+	__u32 activity_control;
+	__u32 activity_weight[2];
+	__u32 activity_threshold[2];
+	__u32 sad_control;
+	__u32 sad_weight[2];
+	__u32 sad_threshold;
+	__u32 reference_control;
+	__u32 reference_bounds;
+	__u32 reference_increase;
+};
+
+struct t31_mdns_c_2d_params {
+	__u32 median_control;
+	__u32 current_median_weight;
+	__u32 reference_median_weight;
+	__u32 background_motion_control;
+	__u32 crop_origin;
+	__u32 crop_extent;
+	__u32 spatial_fusion_control;
+	__u32 current_spatial_fusion[T31_MDNS_FUSION_WORDS];
+	__u32 reference_spatial_fusion[T31_MDNS_FUSION_WORDS];
+	__u32 current_edge_threshold;
+	__u32 current_edge_weight;
+	__u32 current_reference_weight;
+	__u32 reference_edge_threshold;
+	__u32 reference_edge_weight;
+	__u32 final_fusion_control;
+	__u32 final_fusion_weight[T31_MDNS_FUSION_WORDS];
+	__u32 false_edge_control;
+	__u32 false_small_motion[2];
+	__u32 false_medium_motion[2];
+	__u32 saturation_control;
+};
+
+/* The topology bits are individually named; the four payloads mirror the
+ * named tisp_mdns_* writer families rather than anonymous word banks.
  */
 struct t31_mdns_params {
 	__u8 enabled;
-	__u8 reserved[3];
-	__u32 top_function;
-	__u32 aux_function;
-	__u32 debug;
-	__u32 y_3d[T31_MDNS_Y_3D_WORDS];
-	__u32 y_2d[T31_MDNS_Y_2D_WORDS];
-	__u32 c_3d[T31_MDNS_C_3D_WORDS];
-	__u32 c_2d[T31_MDNS_C_2D_WORDS];
+	__u8 luma_current_spatial;
+	__u8 luma_reference_spatial;
+	__u8 luma_temporal;
+	__u8 chroma_current_spatial;
+	__u8 chroma_reference_spatial;
+	__u8 chroma_temporal;
+	__u8 background_motion;
+	__u8 reference_weight_bypass;
+	__u8 stationary_groups;
+	__u8 pseudo_noise;
+	__u8 pseudo_noise_limit;
+	__u8 luma_debug;
+	__u8 chroma_debug;
+	__u8 reserved[2];
+	struct t31_mdns_y_3d_params y_3d;
+	struct t31_mdns_y_2d_params y_2d;
+	struct t31_mdns_c_3d_params c_3d;
+	struct t31_mdns_c_2d_params c_2d;
 };
 
 struct t31_ydns_params {

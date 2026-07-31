@@ -24,7 +24,7 @@
     { "t31.tone": {
       "toe_slope": 0.82, "low_knot": 0.24438,
       "high_knot": 0.63539, "white_level": 1.0,
-      "local_contrast_reference_profile": false
+      "local_contrast_strength": 0.12, "defog_strength": 0.0
     } },
     { "t31.filters": {
       "denoise_strength": 1.0, "sharpness": 1.10,
@@ -32,7 +32,7 @@
       "defect_correction_strength": 0.0,
       "raw_denoise_strength": 0.0, "demosaic_strength": 1.0,
       "special_pixel_denoise_strength": 0.0,
-      "sdns_gaussian_basis": false, "mdns_reference_profile": false
+      "sdns_gaussian_basis": false, "mdns_strength": 1.0
     } }
   ]
 }

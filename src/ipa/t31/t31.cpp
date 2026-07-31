@@ -104,8 +104,9 @@ struct T31Profile {
 	double demosaicStrength = 1.0;
 	double specialPixelDenoiseStrength = 0.0;
 	bool sdnsGaussianBasis = false;
-	bool mdnsReferenceProfile = false;
-	bool localContrastReferenceProfile = false;
+	double mdnsStrength = 0.0;
+	double localContrastStrength = 0.0;
+	double defogStrength = 0.0;
 	std::array<double, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 };
 
@@ -348,7 +349,8 @@ int loadProfile(const std::string &path, const std::string &name,
 		} else if (algorithm == "t31.tone") {
 			if (!checkKeys(data, { "toe_slope", "low_knot", "high_knot",
 						       "white_level",
-						       "local_contrast_reference_profile" }, &detail) ||
+						       "local_contrast_strength",
+						       "defog_strength" }, &detail) ||
 			    !readNumber(data, "toe_slope", 0.0, 4.0,
 					&candidate.toneToeSlope, &detail) ||
 			    !readNumber(data, "low_knot", 0.000001, 0.999999,
@@ -357,8 +359,10 @@ int loadProfile(const std::string &path, const std::string &name,
 					&candidate.toneHighKnot, &detail) ||
 			    !readNumber(data, "white_level", 0.5, 1.0,
 					&candidate.toneWhiteLevel, &detail) ||
-			    !readBool(data, "local_contrast_reference_profile",
-				      &candidate.localContrastReferenceProfile, &detail))
+			    !readNumber(data, "local_contrast_strength", 0.0, 1.0,
+					&candidate.localContrastStrength, &detail) ||
+			    !readNumber(data, "defog_strength", 0.0, 1.0,
+					&candidate.defogStrength, &detail))
 				goto invalid_algorithm;
 			if (candidate.toneLowKnot >= candidate.toneHighKnot) {
 				detail = "low_knot must be less than high_knot";
@@ -372,7 +376,7 @@ int loadProfile(const std::string &path, const std::string &name,
 						       "demosaic_strength",
 						       "special_pixel_denoise_strength",
 						       "sdns_gaussian_basis",
-						       "mdns_reference_profile" }, &detail) ||
+						       "mdns_strength" }, &detail) ||
 			    !readNumber(data, "denoise_strength", 0.0, 1.0,
 					&candidate.denoiseStrength, &detail) ||
 			    !readNumber(data, "sharpness", 0.0, 2.0,
@@ -389,8 +393,8 @@ int loadProfile(const std::string &path, const std::string &name,
 					&candidate.specialPixelDenoiseStrength, &detail) ||
 			    !readBool(data, "sdns_gaussian_basis",
 				      &candidate.sdnsGaussianBasis, &detail) ||
-			    !readBool(data, "mdns_reference_profile",
-				      &candidate.mdnsReferenceProfile, &detail))
+			    !readNumber(data, "mdns_strength", 0.0, 1.0,
+					&candidate.mdnsStrength, &detail))
 				goto invalid_algorithm;
 		} else {
 			*error = "unknown algorithm '" + algorithm + "'";
@@ -433,123 +437,477 @@ constexpr uint32_t kSensorDecisionDelay =
 constexpr unsigned int kAeStableFrames = 6;
 constexpr unsigned int kAwbStableUpdates = 3;
 
-/* Transitional MDNS oracle, split by the four bounded parameter families in
- * ABI v7. These 160 words were measured from the physical linear GC2053 path
- * (capture 193, daylight at three integration lines / about 2.15x analogue
- * gain), contain
- * no addresses, and are intentionally owned by the IPA
- * rather than the kernel. This is marked technical debt: tisp_mdns_* already
- * gives us names for the underlying controls, and this table must be replaced
- * incrementally by a gain-aware sensor-noise/motion model that synthesizes the
- * same typed fields. Keeping the known-good endpoint now lets us validate the
- * history routing and quantify each later generated substitution.
- */
-/* clang-format off */
-static const uint32_t gc2053MdnsReference[] = {
-	0x00000002, 0x78441010, 0x000014f1, 0xff0200b4, 0x00080000, 0x04300780, 0x00000000, 0x78431010,
-	0x000014f0, 0xff0200b4, 0x00000008, 0x04380778, 0x00000003, 0x78441010, 0x000014f0, 0xff0200b4,
-	0x00080008, 0x04300778, 0x00000001, 0x78431010, 0x000014f1, 0xff0200b4, 0x00000000, 0x001c0018,
-	0x00240020, 0x00070006, 0x00090008, 0x00000000, 0x0a0a0a0a, 0x00008e8e, 0x00000100, 0x80808080,
-	0x80808080, 0x80807e7c, 0x80808080, 0x00000104, 0x80808080, 0x80808080, 0x80808080, 0x80808080,
-	0x00000106, 0x80808080, 0x80808080, 0x80808080, 0x80808080, 0x00000130, 0x80808080, 0x80808080,
-	0x80808080, 0x80808080, 0x00000002, 0x80808080, 0x80808080, 0xff023059, 0xc0b38005, 0xe0dbd5cd,
-	0xf5f0ebe6, 0xfafafafa, 0xc0b38005, 0xe0dbd5cd, 0xf5f0ebe6, 0xfafafafa, 0xc0b38005, 0xe0dbd5cd,
-	0xf5f0ebe6, 0xfafafafa, 0xc0b38005, 0xe0dbd5cd, 0xf5f0ebe6, 0xfafafafa, 0xc0b38005, 0xe0dbd5cd,
-	0xf5f0ebe6, 0xfafafafa, 0x00141402, 0x00d214e1, 0x000000ff, 0x00000509, 0x00000000, 0x00000509,
-	0x00000000, 0x00000000, 0xa9a9a9a9, 0xa9a9a9a9, 0x77a9a9a9, 0x00001345, 0xa9a9a9a9, 0xa9a9a9a9,
-	0x77a9a9a9, 0x00131345, 0x00281e14, 0x000000dc, 0x00000000, 0x00281e14, 0x000000dc, 0x00000000,
-	0x07070707, 0x07070707, 0x04070707, 0x00000000, 0x00004300, 0x00008080, 0x00000000, 0x80808080,
-	0x80808080, 0x80808080, 0x80808080, 0x00000000, 0x80808080, 0x80808080, 0x80808080, 0x80808080,
-	0x00000000, 0x80808080, 0x80808080, 0x80808080, 0x80808080, 0x00000000, 0x80808080, 0x80808080,
-	0x80808080, 0x80808080, 0x00000001, 0x00808080, 0x00000000, 0xffff3141, 0x00141400, 0x00c20aff,
-	0x000000ff, 0x09091480, 0x00000000, 0x00000000, 0x0017ffa1, 0x00060000, 0x021003c0, 0x00000000,
-	0xffffffff, 0xffffffff, 0xffffffff, 0x00ffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x00ffffff,
-	0x001e140a, 0x000000c8, 0x00000000, 0x001e140a, 0x000000c8, 0x00000001, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x1e140a80, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00200040,
-};
-/* clang-format on */
 
-/* Transitional ADR/defog endpoint measured from the physical GC2053 path.
- * It is deliberately userspace-owned: the kernel exposes only a fixed,
- * bounded register layout. This remains technical debt until the IPA derives
- * all 572 values from scene statistics and an open local-tone algorithm.
- */
-/* clang-format off */
-static const uint32_t gc2053LocalContrastReference[] = {
-	0x00000000, 0x00000000, 0x00000000, 0x006c0000, 0x014400d8, 0x021c01b0, 0x02f40288, 0x03cc0360,
-	0x00000438, 0x006b0000, 0x014100d6, 0x021701ac, 0x02ed0282, 0x03c30358, 0x0499042e, 0x056e0504,
-	0x064205d8, 0x071606ac, 0x00000780, 0x00210010, 0x00440032, 0x006b0057, 0x00970081, 0x00c800af,
-	0x010100e4, 0x01440121, 0x0194016a, 0x01fb01c4, 0x0287023b, 0x036802e8, 0x05cf042b, 0x00440022,
-	0x008e0068, 0x00dc00b4, 0x01310106, 0x018e015f, 0x01f401c0, 0x0264022a, 0x02e302a2, 0x03730328,
-	0x041a03c3, 0x04e10478, 0x05d70555, 0x071a066c, 0x08da07eb, 0x0c630a4f, 0x000010dc, 0x00000000,
-	0x01010000, 0x03020202, 0x04040303, 0x07060505, 0x0b0a0908, 0x0d0d0c0b, 0x0d0d0d0d, 0x00000000,
-	0x01010000, 0x03020202, 0x04040303, 0x07060505, 0x0a090807, 0x0d0d0c0b, 0x0d0d0d0d, 0x00000000,
-	0x01010000, 0x02020201, 0x04030303, 0x07060504, 0x0a0a0908, 0x0a0a0a0a, 0x0a0a0a0a, 0x00000000,
-	0x01010000, 0x02020201, 0x04030303, 0x07060505, 0x0b0b0908, 0x0b0b0b0b, 0x0b0b0b0b, 0x00000000,
-	0x00000000, 0x01000000, 0x02010101, 0x02020202, 0x03030303, 0x03030303, 0x03030303, 0x0000f241,
-	0x1010100d, 0x101e0a10, 0x28201808, 0x3c3c3c3c, 0x003c0038, 0x04030304, 0x03030303, 0x00181008,
-	0x00201c0a, 0x07060505, 0x00804020, 0x00201a08, 0x00000203, 0x00100c04, 0x0000041f, 0x00050506,
-	0x00806040, 0x00201c05, 0x00060505, 0x00804020, 0x20201810, 0x00060505, 0x00804020, 0x20201812,
-	0x00ab0054, 0x7b7b7be3, 0x808080e1, 0x828282de, 0x848484dc, 0x878787dc, 0x878787dc, 0x888888d9,
-	0x888888d9, 0x858585dc, 0x818181de, 0x838383de, 0x898989d9, 0x8c8c8cd9, 0x8d8d8dd9, 0x8e8e8ed6,
-	0x8e8e8ed6, 0x8f8f8fd6, 0x8c8c8cd9, 0x8c8c8cd9, 0x878787dc, 0xabababcf, 0xbebebed9, 0xbcbcbcd9,
-	0xb0b0b0d1, 0x9c9c9cd1, 0x8d8d8dd9, 0x838383de, 0x878787dc, 0x8f8f8fd6, 0x8c8c8cd9, 0xd7d7d7e3,
-	0xe3e3e3e6, 0xd8d8d8e3, 0xd5d5d5e3, 0xa7a7a7cc, 0x868686dc, 0x838383de, 0x969696d4, 0x8b8b8bd9,
-	0x7a7a7ae3, 0xd4d4d4e3, 0xe5e5e5e6, 0xd5d5d5e3, 0xadadadcf, 0x939393d6, 0x828282de, 0xa4a4a4cf,
-	0xa7a7a7cc, 0xa1a1a1cf, 0x8a8a8ad9, 0xd8d8d8e3, 0xd5d5d5e3, 0xa1a1a1cf, 0x8a8a8ad9, 0x838383de,
-	0x8a8a8ad9, 0xa0a0a0d1, 0xafafafd1, 0xbfbfbfdc, 0xbababad6, 0xe4e4e4e6, 0xbebebed9, 0x8a8a8ad9,
-	0x747474e6, 0x868686dc, 0x7e7e7ee1, 0x8f8f8fd6, 0xa8a8a8cc, 0xb9b9b9d6, 0xbcbcbcd9, 0xd3d3d3e3,
-	0xa0a0a0d1, 0x898989d9, 0x7b7b7be3, 0x777777e6, 0x858585dc, 0x9b9b9bd1, 0xadadadcf, 0xc1c1c1dc,
-	0xbbbbbbd9, 0xbfbfbfdc, 0x939393d6, 0x838383de, 0x737373e6, 0x8b8b8bd9, 0x878787dc, 0x9e9e9ed1,
-	0x979797d4, 0xbfbfbfdc, 0xb8b8b8d6, 0xb2b2b2d1, 0x898989d9, 0x7d7d7de1, 0x727272e6, 0xb6b6b6d4,
-	0x8a8a8ad9, 0xa1a1a1cf, 0xa6a6a6cf, 0xbcbcbcd9, 0xb9b9b9d6, 0xb5b5b5d4, 0x838383de, 0x787878e6,
-	0x737373e6, 0xcccccce1, 0x919191d6, 0x9f9f9fd1, 0x8d8d8dd9, 0xa8a8a8cc, 0xb4b4b4d4, 0xbebebed9,
-	0xb6b6b6d4, 0xafafafd1, 0x9e9e9ed1, 0xb1b1b1d1, 0x868686dc, 0x929292d6, 0x8f8f8fd6, 0xa1a1a1cf,
-	0xb2b2b2d1, 0xbcbcbcd9, 0xc3c3c3de, 0xcdcdcde1, 0xabababcc, 0x969696d4, 0x939393d6, 0xa1a1a1cf,
-	0xa0a0a0d1, 0xa8a8a8cc, 0xa0a0a0d1, 0xa7a7a7cc, 0x9a9a9ad4, 0x888888d9, 0x9b9b9bd1, 0x9e9e9ed1,
-	0xcdcdcde1, 0xafafafd1, 0xb0b0b0d1, 0xb4b4b4d4, 0x979797d4, 0x7b7b7be3, 0x7b7b7be3, 0x787878e6,
-	0x808080e1, 0xa5a5a5cf, 0xb5b5b5d4, 0xa4a4a4cf, 0x999999d4, 0xadadadcf, 0xb7b7b7d6, 0x767676e6,
-	0x767676e6, 0x808080e1, 0x878787dc, 0x8e8e8ed6, 0xa1a1a1cf, 0x9c9c9cd1, 0x969696d4, 0xa4a4a4cf,
-	0xb4b4b4d4, 0x858585dc, 0x868686dc, 0xa5a5a5cf, 0x929292d6, 0x919191d6, 0x8e8e8ed6, 0x939393d6,
-	0x969696d4, 0x9e9e9ed1, 0xa8a8a8cc, 0x999999d4, 0x959595d4, 0x8d8d8dd9, 0x9e9e9ed1, 0x949494d4,
-	0x898989d9, 0x919191d6, 0x949494d6, 0x878787dc, 0x8d8d8dd9, 0x010e0140, 0x010e0000, 0x032a021c,
-	0x00000438, 0x01400000, 0x03c00280, 0x06400500, 0x00000780, 0x03f60042, 0x07300050, 0x00420021,
-	0x00c60083, 0x018e0108, 0x03200215, 0x06230428, 0x0000081c, 0x06000600, 0x06000600, 0x06000600,
-	0x06000600, 0x00000400, 0x0075003a, 0x014c00e4, 0x02d101cb, 0x04ca0393, 0x076005a7, 0x003e091a,
-	0x00f6007e, 0x0209016b, 0x03f00317, 0x05da0501, 0x093c078b, 0x00940049, 0x01ce0124, 0x03b50296,
-	0x055c048b, 0x07d1062e, 0x004a0974, 0x01290096, 0x02a601d9, 0x049203c9, 0x06340563, 0x097807d6,
-	0x00540029, 0x00e800a8, 0x01a80128, 0x03290229, 0x06230429, 0x002f081c, 0x00ba005f, 0x01520106,
-	0x029c01f6, 0x04cf03c3, 0x088a06ac, 0x007b003d, 0x015f00ef, 0x02fc01f0, 0x04ee03cc, 0x077c05c8,
-	0x00390930, 0x00df0073, 0x01bb0145, 0x037802b9, 0x059504b7, 0x090e0751, 0x0055002a, 0x00e900a9,
-	0x01aa0129, 0x032e022b, 0x062a0430, 0x00480822, 0x011f0092, 0x028701c3, 0x048003a4, 0x06250553,
-	0x096e07c9, 0x00810040, 0x017500fc, 0x032a021b, 0x050e040a, 0x079505e6, 0x00290944, 0x00a80054,
-	0x012800e8, 0x022901a8, 0x04290329, 0x081c0623, 0x00720038, 0x014000dc, 0x02ac01b1, 0x04ad0368,
-	0x074a058c, 0x00330908, 0x00c90067, 0x0176011f, 0x02f90241, 0x05320442, 0x08cc06ff, 0x0080003f,
-	0x016e00f9, 0x031d020f, 0x050503f9, 0x078d05dd, 0x002d093e, 0x00b3005b, 0x014100fa, 0x026a01d5,
-	0x04960386, 0x0864067d, 0x00730039, 0x014500df, 0x02b901bb, 0x04b70378, 0x07510595, 0x0039090e,
-	0x00e10074, 0x01c10148, 0x038102c1, 0x059b04bd, 0x09120756, 0x00650032, 0x011900c5, 0x022d016d,
-	0x042002e2, 0x06eb051a, 0x003608bc, 0x00d3006d, 0x01930130, 0x03330275, 0x05650483, 0x08ee0729,
-	0x008c0045, 0x01af0115, 0x0383026d, 0x0542046f, 0x07bd0616, 0x00420964, 0x01080086, 0x02450192,
-	0x04460356, 0x0601052c, 0x095607ab, 0x00860042, 0x01920108, 0x03560245, 0x052c0446, 0x07ab0601,
-	0x003a0956, 0x00e40075, 0x01cb014c, 0x039302d1, 0x05a704ca, 0x091a0760, 0x014000a0, 0x03330266,
-	0x04cd0400, 0x0000059a, 0x0f3c14c3, 0x0af90caa, 0x08b309b5, 0x072307dc, 0x05f30682, 0x04fd0572,
-	0x042f0492, 0x037d03d3, 0x02e0032c, 0x02550299, 0x01d70215, 0x0165019d, 0x00fc012f, 0x009a00ca,
-	0x0040006c, 0x00000015, 0x00800000, 0x02000100, 0x06000400, 0x0e000a00, 0x00000f00, 0x00070007,
-	0x00090008, 0x000a0009, 0x0008000a, 0x00400020, 0x00c00080, 0x01800100, 0x03000200, 0x06000400,
-	0x00000800, 0x06060505, 0x08070706, 0x0b090908, 0x00000000, 0x00000000, 0x01010000, 0x01010101,
-	0x02020202, 0x04030303, 0x04040404, 0x04040404, 0x00000000, 0x00000000, 0x00000000, 0x01010000,
-	0x01010101, 0x02020201, 0x02020202, 0x02020202, 0x00000000, 0x00000000, 0x01010000, 0x01010101,
-	0x02010101, 0x02020202, 0x02020202, 0x02020202, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000, 0x01010101, 0x02020201,
-	0x03030302, 0x03030303, 0x03030303, 0x03030303, 0x00400020, 0x00c00080, 0x01800100, 0x03000200,
-	0x06000400, 0x00000800, 0x06060505, 0x08070706, 0x0b090908, 0x004a0000, 0x008e006f, 0x00c100a9,
-	0x00ec00d7, 0x01840100, 0x037b024c, 0x00310000, 0x00750054, 0x00b00093, 0x00e600cb, 0x01be0100,
-	0x05470308, 0x00200000, 0x00600040, 0x00a00080, 0x00e000c0, 0x02000100, 0x08000400, 0x00150000,
-	0x004f0031, 0x0092006f, 0x00da00b5, 0x024c0100, 0x0c200547, 0x000e0000, 0x00410025, 0x00850061,
-	0x00d400ab, 0x02a40100, 0x126106f7, 0x04000400, 0x08000600, 0x00000800, 0x03d403d4, 0x03d403d4,
-	0x000003d4, 0x00090900, 0x015e009d, 0x03f90260,
-};
-/* clang-format on */
+
+constexpr uint32_t packU8(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	return a | (b << 8) | (c << 16) | (d << 24);
+}
+
+constexpr uint32_t packU16(uint32_t a, uint32_t b)
+{
+	return a | (b << 16);
+}
+
+static void generateMdns(struct t31_mdns_params *mdns, double strength,
+			 double gain, double motion)
+{
+	memset(mdns, 0, sizeof(*mdns));
+	if (strength <= 0.0)
+		return;
+
+	mdns->enabled = 1;
+	mdns->luma_current_spatial = 1;
+	mdns->luma_reference_spatial = 1;
+	mdns->luma_temporal = 1;
+	mdns->chroma_current_spatial = 1;
+	mdns->chroma_reference_spatial = 1;
+	mdns->chroma_temporal = 1;
+	mdns->reference_weight_bypass = 1;
+	mdns->stationary_groups = 3;
+	mdns->pseudo_noise = 1;
+	mdns->pseudo_noise_limit = 15;
+
+	/* SOURCE: tisp_mdns_y_3d_param_cfg. The four 16-pixel statistic
+	 * quadrants are derived from the active 1920x1080 GC2053 mode. They are
+	 * geometry, not tuning endpoints.
+	 */
+	const uint32_t quadrant[T31_MDNS_FULL_QUADRANTS][T31_MDNS_QUADRANT_WORDS] = {
+		{ 2, packU8(16, 16, 68, 120), 0, 0, 8U << 16, packU16(1920, 1072) },
+		{ 0, packU8(16, 16, 67, 120), 0, 0, 8, packU16(1912, 1080) },
+		{ 3, packU8(16, 16, 68, 120), 0, 0, packU16(8, 8), packU16(1912, 1072) },
+	};
+	memcpy(mdns->y_3d.quadrant, quadrant, sizeof(quadrant));
+	mdns->y_3d.last_quadrant[0] = 1;
+	mdns->y_3d.last_quadrant[1] = packU8(16, 16, 67, 120);
+	const unsigned int sigma = static_cast<unsigned int>(
+		std::min(80.0, 20.0 + 9.0 * std::log2(std::max(1.0, gain))));
+	const unsigned int motionThreshold = static_cast<unsigned int>(
+		std::min(255.0, sigma + 96.0 * std::min(1.0, motion)));
+	for (unsigned int q = 0; q < T31_MDNS_FULL_QUADRANTS; ++q) {
+		mdns->y_3d.quadrant[q][2] = (motionThreshold << 8) |
+			(q == 0 ? 0xf1 : 0xf0);
+		mdns->y_3d.quadrant[q][3] = packU8(180, 0, 2, 255);
+	}
+	mdns->y_3d.last_quadrant[2] = (motionThreshold << 8) | 0xf1;
+	mdns->y_3d.last_quadrant[3] = packU8(180, 0, 2, 255);
+	mdns->y_3d.history_compare[0] = packU16(24, 28);
+	mdns->y_3d.history_compare[1] = packU16(32, 36);
+	mdns->y_3d.history_threshold[0] = packU16(6, 7);
+	mdns->y_3d.history_threshold[1] = packU16(8, 9);
+	mdns->y_3d.corner_geometry = packU8(10, 10, 10, 10);
+	mdns->y_3d.corner_adjust = packU16(142, 142);
+	mdns->y_3d.edge_control = 0x100;
+	mdns->y_3d.luma_control = 0x104;
+	mdns->y_3d.distance_control = 0x106;
+	mdns->y_3d.activity_control = 0x130;
+	mdns->y_3d.sad_control = 2;
+	const uint32_t neutral = packU8(128, 128, 128, 128);
+	for (uint32_t *word : { mdns->y_3d.edge_weight,
+				 mdns->y_3d.edge_threshold,
+				 mdns->y_3d.luma_weight,
+				 mdns->y_3d.luma_threshold,
+				 mdns->y_3d.distance_weight,
+				 mdns->y_3d.distance_threshold,
+				 mdns->y_3d.activity_weight,
+				 mdns->y_3d.activity_threshold,
+				 mdns->y_3d.sad_weight }) {
+		word[0] = neutral;
+		word[1] = neutral;
+	}
+	mdns->y_3d.edge_threshold[0] = packU8(124, 126, 128, 128);
+	mdns->y_3d.sad_threshold = packU8(motionThreshold, 48, 2, 255);
+
+	uint8_t reference[16];
+	for (unsigned int i = 0; i < 16; ++i) {
+		double weight = 5.0 + (245.0 * strength) *
+			(1.0 - std::exp(-static_cast<double>(i) / 1.55));
+		weight *= 1.0 - 0.65 * std::min(1.0, motion);
+		reference[i] = static_cast<uint8_t>(
+			std::max(0.0, std::min(250.0, weight)) + 0.5);
+	}
+	for (unsigned int bank = 0; bank < T31_MDNS_REFERENCE_BANKS; ++bank)
+		for (unsigned int word = 0; word < T31_MDNS_REFERENCE_WORDS; ++word)
+			mdns->y_3d.stationary_reference[bank][word] =
+				packU8(reference[word * 4], reference[word * 4 + 1],
+				       reference[word * 4 + 2], reference[word * 4 + 3]);
+	memcpy(mdns->y_3d.pseudo_noise_reference,
+	       mdns->y_3d.stationary_reference[0],
+	       sizeof(mdns->y_3d.pseudo_noise_reference));
+	mdns->y_3d.reference_control = packU8(2, 20, 20, 0);
+	mdns->y_3d.reference_bounds = packU8(225, 20, 210, 0);
+	mdns->y_3d.reference_increase = 255;
+
+	mdns->y_2d.current_bilateral_control = 0x509;
+	mdns->y_2d.reference_bilateral_control = 0x509;
+	mdns->y_2d.spatial_fusion_control = 0;
+	const uint8_t spatial = static_cast<uint8_t>(
+		std::max(0.0, std::min(255.0, 169.0 * strength)) + 0.5);
+	for (unsigned int i = 0; i < T31_MDNS_FUSION_WORDS; ++i) {
+		mdns->y_2d.current_spatial_fusion[i] =
+			packU8(spatial, spatial, spatial, i == 3 ? 0 : spatial);
+		mdns->y_2d.reference_spatial_fusion[i] =
+			mdns->y_2d.current_spatial_fusion[i];
+	}
+	mdns->y_2d.current_edge_threshold = packU8(20, 30, 40, 0);
+	mdns->y_2d.current_edge_weight = 220;
+	mdns->y_2d.reference_edge_threshold = mdns->y_2d.current_edge_threshold;
+	mdns->y_2d.reference_edge_weight = 220;
+	mdns->y_2d.final_fusion_control = 0;
+	for (unsigned int i = 0; i < T31_MDNS_FUSION_WORDS; ++i)
+		mdns->y_2d.final_fusion_weight[i] = packU8(7, 7, 7, i == 3 ? 0 : 7);
+	mdns->y_2d.contrast_strength = 0x4300;
+
+	mdns->c_3d.corner_adjust = packU16(128, 128);
+	mdns->c_3d.sad_control = 1;
+	mdns->c_3d.sad_weight[0] = 0x00808080;
+	mdns->c_3d.sad_threshold = packU8(65, 49, 255, 255);
+	mdns->c_3d.reference_control = packU8(0, 20, 20, 0);
+	mdns->c_3d.reference_bounds = packU8(255, 10, 194, 0);
+	mdns->c_3d.reference_increase = 255;
+	for (uint32_t *word : { mdns->c_3d.edge_weight,
+				 mdns->c_3d.edge_threshold,
+				 mdns->c_3d.luma_weight,
+				 mdns->c_3d.luma_threshold,
+				 mdns->c_3d.distance_weight,
+				 mdns->c_3d.distance_threshold,
+				 mdns->c_3d.activity_weight,
+				 mdns->c_3d.activity_threshold }) {
+		word[0] = neutral;
+		word[1] = neutral;
+	}
+
+	mdns->c_2d.median_control = packU8(128, 20, 9, 9);
+	mdns->c_2d.background_motion_control = 0x0017ffa1;
+	mdns->c_2d.crop_origin = 6U << 16;
+	mdns->c_2d.crop_extent = packU16(960, 528);
+	for (unsigned int i = 0; i < T31_MDNS_FUSION_WORDS; ++i) {
+		mdns->c_2d.current_spatial_fusion[i] = i == 3 ? 0x00ffffff : 0xffffffff;
+		mdns->c_2d.reference_spatial_fusion[i] =
+			mdns->c_2d.current_spatial_fusion[i];
+	}
+	mdns->c_2d.current_edge_threshold = packU8(10, 20, 30, 0);
+	mdns->c_2d.current_edge_weight = 200;
+	mdns->c_2d.reference_edge_threshold = mdns->c_2d.current_edge_threshold;
+	mdns->c_2d.reference_edge_weight = 200;
+	mdns->c_2d.final_fusion_control = 1;
+	mdns->c_2d.false_edge_control = packU8(128, 10, 20, 30);
+	mdns->c_2d.saturation_control = packU16(64, 32);
+}
+
+static void generateLocalContrast(struct t31_local_contrast_params *local,
+				  const struct t31_isp_stats *stats,
+				  double localStrength, double defogStrength)
+{
+	memset(local, 0, sizeof(*local));
+	local->temporal_smoothing = 75;
+	local->adr_enabled = localStrength > 0.0;
+	local->defog_enabled = defogStrength > 0.0;
+	if (!local->adr_enabled && !local->defog_enabled)
+		return;
+
+	uint64_t histogramTotal = 0;
+	for (unsigned int i = 0; i < T31_AE_HIST_BINS; ++i)
+		histogramTotal += stats->ae_histogram[i];
+	auto percentile = [&](unsigned int numerator, unsigned int denominator,
+			      unsigned int fallback) {
+		uint64_t cumulative = 0;
+
+		for (unsigned int i = 0; i < T31_AE_HIST_BINS && histogramTotal; ++i) {
+			cumulative += stats->ae_histogram[i];
+			if (cumulative * denominator >= histogramTotal * numerator)
+				return i;
+		}
+		return fallback;
+	};
+	const unsigned int low = percentile(1, 10, 32);
+	const unsigned int median = percentile(1, 2, 112);
+	const unsigned int high = percentile(9, 10, 224);
+	const double shadowNeed = std::max(0.0, std::min(1.0,
+		(96.0 - static_cast<double>(median)) / 96.0));
+	const double dynamicRange = std::max(0.0, std::min(1.0,
+		(static_cast<double>(high) - low) / 224.0));
+
+	/* ADR uses a 6x4 block layout. These boundaries are derived from the
+	 * active 1920x1080 mode, rather than retained from a register capture.
+	 */
+	local->adr_grid_size = packU16(1920 / 6, 1080 / 4);
+	const uint32_t geometry[T31_ADR_GRID_WORDS] = {
+		packU16(0, 1080 / 4), packU16(1080 / 2, 3 * 1080 / 4), 1080,
+		packU16(0, 1920 / 6), packU16(2 * 1920 / 6, 3 * 1920 / 6),
+		packU16(4 * 1920 / 6, 5 * 1920 / 6), 1920,
+	};
+	memcpy(local->adr_grid_geometry, geometry, sizeof(geometry));
+	local->adr_stat_crop[0] = packU16(66, 1080 - 66);
+	local->adr_stat_crop[1] = packU16(80, 1920 - 80);
+	local->adr_control = packU16(1920 / 12, 1920 / 6);
+	local->adr_static_control[0] = packU16(614, 819);
+	local->adr_static_control[1] = packU16(1024, 1229);
+	local->adr_static_control[2] = 1434;
+
+	/* SOURCE: Tiziano_adr_fpga and tisp_adr_set_params in the vendor driver.
+	 * The map is exactly 24 block-local curves of 11 points; there is no pad
+	 * point between curves. Each curve evaluates the documented map-X knots.
+	 * This matters because treating the bank as 22x12 makes every boundary
+	 * non-monotone and drives the ADR output into clipping.
+	 *
+	 * The open algorithm resamples the 15x15 AE grid to the ADR 6x4 layout and
+	 * uses a gain-like power curve per block. Dark blocks receive more shadow
+	 * lift, while the histogram term reduces unnecessary lift in already flat
+	 * scenes. All values are derived from the current frame.
+	 */
+	static const uint16_t mapKneePoints[T31_ADR_MAP_POINTS] = {
+		32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+	};
+	const double sceneAdaptation = 0.35 + 0.45 * shadowNeed +
+		0.20 * dynamicRange;
+	for (unsigned int blockRow = 0; blockRow < T31_ADR_BLOCK_ROWS;
+	     ++blockRow) {
+		unsigned int rowBegin = blockRow * T31_AE_GRID_HEIGHT /
+			T31_ADR_BLOCK_ROWS;
+		unsigned int rowEnd = (blockRow + 1) * T31_AE_GRID_HEIGHT /
+			T31_ADR_BLOCK_ROWS;
+
+		for (unsigned int blockColumn = 0;
+		     blockColumn < T31_ADR_BLOCK_COLUMNS; ++blockColumn) {
+			unsigned int columnBegin = blockColumn * T31_AE_GRID_WIDTH /
+				T31_ADR_BLOCK_COLUMNS;
+			unsigned int columnEnd = (blockColumn + 1) * T31_AE_GRID_WIDTH /
+				T31_ADR_BLOCK_COLUMNS;
+			uint64_t blockSum = 0;
+			uint64_t blockSamples = 0;
+
+			for (unsigned int row = rowBegin; row < rowEnd; ++row) {
+				for (unsigned int column = columnBegin;
+				     column < columnEnd; ++column) {
+					const struct t31_ae_cell &cell =
+						stats->ae[row][column];
+
+					blockSum += cell.sum;
+					blockSamples += cell.samples;
+				}
+			}
+			double blockLuma = blockSamples ?
+				static_cast<double>(blockSum) / blockSamples : median;
+			double darkness = 1.0 - std::min(255.0, blockLuma) / 255.0;
+			double gamma = std::max(0.55,
+				1.0 - localStrength * sceneAdaptation *
+					(0.35 + 0.85 * darkness));
+			unsigned int block = blockRow * T31_ADR_BLOCK_COLUMNS +
+				blockColumn;
+
+			for (unsigned int point = 0; point < T31_ADR_MAP_POINTS;
+			     ++point) {
+				double x = static_cast<double>(mapKneePoints[point]) /
+					4095.0;
+				local->adr_map_knee_y[block][point] =
+					static_cast<uint16_t>(std::min(4095.0,
+						4095.0 * std::pow(x, gamma)) + 0.5);
+			}
+		}
+	}
+	for (unsigned int word = 0; word < T31_ADR_CENTER_WORDS; ++word) {
+		unsigned int a = static_cast<unsigned int>(
+			4096.0 * std::exp(-(word * 2.0) / 8.0) + 0.5);
+		unsigned int b = static_cast<unsigned int>(
+			4096.0 * std::exp(-(word * 2.0 + 1.0) / 8.0) + 0.5);
+		local->adr_center_distance[word] = packU16(a, b);
+	}
+	const uint32_t mapKnee[6] = {
+		packU16(32, 64), packU16(128, 192), packU16(256, 384),
+		packU16(512, 768), packU16(1024, 1536), 2048,
+	};
+	const uint32_t ctcKnee[5] = {
+		packU16(0, 128), packU16(256, 512), packU16(1024, 1536),
+		packU16(2560, 3584), 3840,
+	};
+	const uint32_t minKneeY[6] = {
+		packU16(33, 66), packU16(131, 198), packU16(264, 398),
+		packU16(533, 800), packU16(1064, 1571), 2076,
+	};
+	memcpy(local->adr_map_knee_x, mapKnee, sizeof(mapKnee));
+	memcpy(local->adr_min_knee_x, mapKnee, sizeof(mapKnee));
+	memcpy(local->adr_min_knee_y, minKneeY, sizeof(minKneeY));
+	memcpy(local->adr_ctc_knee_x, ctcKnee, sizeof(ctcKnee));
+	for (unsigned int word = 0; word < 5; ++word)
+		local->adr_ctc_knee_y[word] = word == 4 ? 1024 :
+			packU16(1536, 1536);
+	local->adr_ctc_map_control[0] = packU16(7, 7);
+	local->adr_ctc_map_control[1] = packU16(8, 9);
+	local->adr_ctc_map_control[2] = packU16(9, 10);
+	local->adr_ctc_map_control[3] = packU16(10, 8);
+	local->adr_map_control[0] = packU8(5, 5, 6, 6);
+	local->adr_map_control[1] = packU8(6, 7, 7, 8);
+	local->adr_map_control[2] = packU8(8, 9, 9, 11);
+	memcpy(local->adr_min_control, local->adr_map_control,
+	       sizeof(local->adr_min_control));
+	for (unsigned int word = 0; word < T31_ADR_WEIGHT_WORDS; ++word) {
+		unsigned int base = word % 8;
+		unsigned int group = word / 8;
+		unsigned int level = std::min(4U, (base + group * 2) / 2);
+		local->adr_weight_lut[word] = packU8(level, level,
+						       std::min(4U, level + 1),
+						       std::min(4U, level + 1));
+	}
+	for (unsigned int word = 0; word < 8; ++word) {
+		unsigned int level22 = word > 4 ? 0 : std::min(2U, word / 2);
+		unsigned int level21 = word < 3 ? 0 : std::min(3U, (word - 2) / 2);
+		local->adr_weight22_lut[word] =
+			packU8(level22, level22, level22, level22);
+		local->adr_weight21_lut[word] =
+			packU8(level21, level21, level21, level21);
+	}
+	/* SOURCE: tiziano_adr_params_init. COC consists of five independent
+	 * 12-point power curves, not one 74-point curve. The vendor endpoints are
+	 * exactly reproduced by y = 256 * (x / 256)^p at exponents 0.6..1.4,
+	 * so retain the equation and its meaningful parameters, not its table.
+	 */
+	static const uint16_t cocX[T31_ADR_COC_POINTS] = {
+		0, 32, 64, 96, 128, 160, 192, 224, 256, 512, 1024, 2048,
+	};
+	for (unsigned int curve = 0; curve < T31_ADR_COC_CURVES; ++curve) {
+		double exponent = 0.6 + 0.2 * curve;
+
+		for (unsigned int point = 0; point < T31_ADR_COC_POINTS; ++point) {
+			double normalized = static_cast<double>(cocX[point]) / 256.0;
+
+			local->adr_coc_knee_y[curve][point] = point ?
+				static_cast<uint16_t>(256.0 * std::pow(normalized, exponent) +
+						      0.5) : 0;
+		}
+	}
+	/* TECHNICAL DEBT: these two adjustment families and mode selectors are
+	 * named and bounded, but remain scalar endpoints established from
+	 * tiziano_adr_params_init. Their response still needs an isolated chart.
+	 */
+	const uint16_t cocPrimary[T31_ADR_COC_ADJUST_POINTS] = {
+		1024, 1024, 1536, 2048, 2048,
+	};
+	const uint16_t cocSecondary[T31_ADR_COC_ADJUST_POINTS] = {
+		980, 980, 980, 980, 980,
+	};
+	const uint8_t cocMode[4] = { 0, 9, 9, 0 };
+	memcpy(local->adr_coc_adjust_primary, cocPrimary, sizeof(cocPrimary));
+	memcpy(local->adr_coc_adjust_secondary, cocSecondary, sizeof(cocSecondary));
+	memcpy(local->adr_coc_adjust_mode, cocMode, sizeof(cocMode));
+	local->adr_hist_diff[0] = packU16(low, median);
+	local->adr_hist_diff[1] = packU16(high, high - low);
+
+	/* Defog is independently selectable. Its output grid comes from current
+	 * AE cells, never from a recorded scene. The hardware's 3x3/5x5 distance
+	 * banks and five weight functions are generated as monotone analytic
+	 * curves. This replaces the captured packed-register replay while keeping
+	 * the geometry and packing in their proper named domains.
+	 */
+	if (!local->defog_enabled)
+		return;
+	for (unsigned int word = 0; word < T31_DEFOG_GRID_Y_WORDS; ++word) {
+		unsigned int coordinateLow = word * 2 * 1080 / 10;
+		unsigned int coordinateHigh = word == T31_DEFOG_GRID_Y_WORDS - 1 ? 0 :
+			(word * 2 + 1) * 1080 / 10;
+
+		local->defog_grid_y[word] = packU16(coordinateLow, coordinateHigh);
+	}
+	for (unsigned int word = 0; word < T31_DEFOG_GRID_X_WORDS; ++word) {
+		unsigned int coordinateLow = word * 2 * 1920 / 18;
+		unsigned int coordinateHigh = word == T31_DEFOG_GRID_X_WORDS - 1 ? 0 :
+			(word * 2 + 1) * 1920 / 18;
+
+		local->defog_grid_x[word] = packU16(coordinateLow, coordinateHigh);
+	}
+	auto generateDistance = [](uint16_t *values, unsigned int count,
+				   double first, double last, double exponent) {
+		for (unsigned int i = 0; i < count; ++i) {
+			double x = count > 1 ? static_cast<double>(i) / (count - 1) : 0.0;
+
+			values[i] = static_cast<uint16_t>(
+				first + (last - first) * std::pow(x, exponent) + 0.5);
+		}
+	};
+	/* TECHNICAL DEBT: the four range endpoints are named scalar calibration
+	 * endpoints recovered from defog_3x3_5x5_params_init. The tables between
+	 * them are generated and may be recalibrated from a point-source chart.
+	 */
+	generateDistance(local->defog_center3_distance,
+			 T31_DEFOG_CENTER3_POINTS, 16.0, 1487.0, 2.0);
+	generateDistance(local->defog_center5_distance,
+			 T31_DEFOG_CENTER5_POINTS, 34.0, 4316.0, 2.25);
+	auto generateWeight = [](uint8_t *values, unsigned int maximum,
+				 double exponent) {
+		for (unsigned int i = 0; i < T31_DEFOG_WEIGHT_POINTS; ++i) {
+			double x = static_cast<double>(i) /
+				(T31_DEFOG_WEIGHT_POINTS - 1);
+			double smooth = x * x * (3.0 - 2.0 * x);
+
+			values[i] = static_cast<uint8_t>(
+				maximum * std::pow(smooth, exponent) + 0.5);
+		}
+	};
+	generateWeight(local->defog_weight02, 13, 0.75);
+	generateWeight(local->defog_weight20, 13, 0.85);
+	generateWeight(local->defog_weight21, 10, 0.90);
+	generateWeight(local->defog_weight12, 11, 1.00);
+	generateWeight(local->defog_weight22, 3, 1.20);
+
+	/* TECHNICAL DEBT: these named scalar controls are the operating endpoint
+	 * recovered from tiziano_defog_params_init. Their bit semantics still need
+	 * isolated chart sweeps. All large geometry, LUT and scene-dependent banks
+	 * are open algorithm outputs rather than copied vendor tables.
+	 */
+	local->defog_main_control[0] = 0x0000f241;
+	local->defog_main_control[1] = packU8(13, 16, 16, 16);
+	local->defog_main_control[2] = packU8(16, 10, 30, 16);
+	const uint32_t baseControl[3] = {
+		0x28201808, 0x3c3c3c3c, 0x003c0038,
+	};
+	const uint32_t localContrastS[4] = {
+		0x04030304, 0x03030303, 0x00181008, 0x00201c0a,
+	};
+	const uint32_t localContrastV[3] = {
+		0x07060505, 0x00804020, 0x00201a08,
+	};
+	const uint32_t chromaS[3] = {
+		0x00000203, 0x00100c04, 0x0000041f,
+	};
+	const uint32_t chromaV[3] = {
+		0x00050506, 0x00806040, 0x00201c05,
+	};
+	const uint32_t darkLevel1[3] = {
+		0x00060505, 0x00804020, 0x20201810,
+	};
+	const uint32_t darkLevel2[3] = {
+		0x00060505, 0x00804020, 0x20201812,
+	};
+	memcpy(local->defog_base_control, baseControl, sizeof(baseControl));
+	memcpy(local->defog_local_contrast_s_control, localContrastS,
+	       sizeof(localContrastS));
+	memcpy(local->defog_local_contrast_v_control, localContrastV,
+	       sizeof(localContrastV));
+	memcpy(local->defog_chroma_s_control, chromaS, sizeof(chromaS));
+	memcpy(local->defog_chroma_v_control, chromaV, sizeof(chromaV));
+	memcpy(local->defog_dark_level1_control, darkLevel1, sizeof(darkLevel1));
+	memcpy(local->defog_dark_level2_control, darkLevel2, sizeof(darkLevel2));
+	local->defog_fpga_parameters = packU16(84, 171);
+	for (unsigned int row = 0; row < T31_DEFOG_BLOCK_ROWS; ++row) {
+		for (unsigned int column = 0; column < T31_DEFOG_BLOCK_COLUMNS; ++column) {
+			unsigned int aeRow = row * T31_AE_GRID_HEIGHT /
+				T31_DEFOG_BLOCK_ROWS;
+			unsigned int aeColumn = column * T31_AE_GRID_WIDTH /
+				T31_DEFOG_BLOCK_COLUMNS;
+			const struct t31_ae_cell &cell = stats->ae[aeRow][aeColumn];
+			unsigned int luma = cell.samples ?
+				std::min<uint32_t>(255, cell.sum / cell.samples) : median;
+			unsigned int contrast = luma > median ? luma - median : median - luma;
+			unsigned int transmission = static_cast<unsigned int>(
+				255.0 - defogStrength * contrast * 0.25 + 0.5);
+			auto &block = local->defog_block[row * T31_DEFOG_BLOCK_COLUMNS + column];
+			block.transmission = std::max(192U, std::min(255U, transmission));
+			block.airlight_red = luma;
+			block.airlight_green = luma;
+			block.airlight_blue = luma;
+		}
+	}
+}
 
 } /* namespace */
 
@@ -571,6 +929,11 @@ public:
 		  blueGainQ16_(1U << 16), autoWhiteBalance_(true),
 		  blackLevelConfigured_(false), ccmConfigured_(false), bcshConfigured_(false),
 		  pipelineConfigured_(false), filtersConfigured_(false),
+		  mdnsConfigured_(false), localContrastConfigured_(false),
+		  previousAeShapeValid_(false), motionEstimate_(0.0),
+		  programmedMdnsGainLog2Q16_(0), programmedMdnsMotion_(0.0),
+		  mdnsLastSequence_(0), localContrastLastSequence_(0),
+		  localContrastLastMean_(0), localContrastStatsValid_(false),
 		  gammaExponent_(0.5), aeTarget_(112), aeTargetHighGain_(112),
 		  brightness_(0.0),
 		  contrast_(1.0), saturation_(1.0), toneToeSlope_(1.0),
@@ -581,7 +944,7 @@ public:
 		  defectCorrectionStrength_(0.0), rawDenoiseStrength_(0.0),
 		  demosaicStrength_(1.0), specialPixelDenoiseStrength_(0.0),
 		  sdnsGaussianBasis_(false),
-		  mdnsReferenceProfile_(false), localContrastReferenceProfile_(false),
+		  mdnsStrength_(0.0), localContrastStrength_(0.0), defogStrength_(0.0),
 		  awbRedCalibrationQ16_(1U << 16),
 		  awbBlueCalibrationQ16_(1U << 16),
 		  awbPriorRed_(0.0), awbPriorBlue_(0.0)
@@ -593,6 +956,7 @@ public:
 			saturationCurve_[index] = 1.0;
 		for (unsigned int index = 0; index < T31_BLACK_LEVEL_CHANNELS; ++index)
 			blackLevel_[index] = 64.0;
+		previousAeShape_.fill(0.0);
 	}
 	~IPAT31();
 
@@ -655,6 +1019,17 @@ private:
 	bool bcshConfigured_;
 	bool pipelineConfigured_;
 	bool filtersConfigured_;
+	bool mdnsConfigured_;
+	bool localContrastConfigured_;
+	std::array<double, T31_AE_GRID_WIDTH * T31_AE_GRID_HEIGHT> previousAeShape_;
+	bool previousAeShapeValid_;
+	double motionEstimate_;
+	uint32_t programmedMdnsGainLog2Q16_;
+	double programmedMdnsMotion_;
+	uint32_t mdnsLastSequence_;
+	uint32_t localContrastLastSequence_;
+	uint32_t localContrastLastMean_;
+	bool localContrastStatsValid_;
 	double gammaExponent_;
 	uint32_t aeTarget_;
 	uint32_t aeTargetHighGain_;
@@ -677,8 +1052,9 @@ private:
 	double demosaicStrength_;
 	double specialPixelDenoiseStrength_;
 	bool sdnsGaussianBasis_;
-	bool mdnsReferenceProfile_;
-	bool localContrastReferenceProfile_;
+	double mdnsStrength_;
+	double localContrastStrength_;
+	double defogStrength_;
 	uint32_t awbRedCalibrationQ16_;
 	uint32_t awbBlueCalibrationQ16_;
 	double awbPriorRed_;
@@ -742,8 +1118,9 @@ void IPAT31::applyProfile(const T31Profile &profile, bool initial)
 	demosaicStrength_ = profile.demosaicStrength;
 	specialPixelDenoiseStrength_ = profile.specialPixelDenoiseStrength;
 	sdnsGaussianBasis_ = profile.sdnsGaussianBasis;
-	mdnsReferenceProfile_ = profile.mdnsReferenceProfile;
-	localContrastReferenceProfile_ = profile.localContrastReferenceProfile;
+	mdnsStrength_ = profile.mdnsStrength;
+	localContrastStrength_ = profile.localContrastStrength;
+	defogStrength_ = profile.defogStrength;
 	std::copy(profile.blackLevel.begin(), profile.blackLevel.end(), blackLevel_);
 	std::copy(profile.saturationCurve.begin(), profile.saturationCurve.end(),
 		  saturationCurve_);
@@ -763,6 +1140,11 @@ void IPAT31::applyProfile(const T31Profile &profile, bool initial)
 	bcshConfigured_ = false;
 	pipelineConfigured_ = false;
 	filtersConfigured_ = false;
+	mdnsConfigured_ = false;
+	localContrastConfigured_ = false;
+	previousAeShapeValid_ = false;
+	motionEstimate_ = 0.0;
+	localContrastStatsValid_ = false;
 	phase_ = ThreeAPhase::Acquisition;
 	aeStableFrames_ = 0;
 	awbStableUpdates_ = 0;
@@ -1006,6 +1388,16 @@ int IPAT31::configure(
 	bcshConfigured_ = false;
 	pipelineConfigured_ = false;
 	filtersConfigured_ = false;
+	mdnsConfigured_ = false;
+	localContrastConfigured_ = false;
+	previousAeShapeValid_ = false;
+	motionEstimate_ = 0.0;
+	programmedMdnsGainLog2Q16_ = gainLog2Q16_;
+	programmedMdnsMotion_ = 0.0;
+	mdnsLastSequence_ = 0;
+	localContrastLastSequence_ = 0;
+	localContrastLastMean_ = 0;
+	localContrastStatsValid_ = false;
 	redGainQ16_ = 1U << 16;
 	blueGainQ16_ = 1U << 16;
 	brightnessControl_ = 0.0;
@@ -1150,6 +1542,45 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 	const bool aeValid = samples && (stats->valid & T31_STATS_VALID_AE);
 	const int aeError = static_cast<int>(mean) - static_cast<int>(target);
 	const unsigned int aeAbsoluteError = std::abs(aeError);
+	/* Motion is the mean change in the normalized spatial-luma pattern. The
+	 * normalization removes uniform AE changes, leaving object/camera motion as
+	 * the signal that should reduce temporal reference weight.
+	 */
+	if (!initial && aeValid) {
+		double frameShape[T31_AE_GRID_WIDTH * T31_AE_GRID_HEIGHT];
+		double shapeMean = 0.0;
+		unsigned int validCells = 0;
+
+		for (unsigned int row = 0; row < T31_AE_GRID_HEIGHT; ++row) {
+			for (unsigned int column = 0; column < T31_AE_GRID_WIDTH; ++column) {
+				unsigned int index = row * T31_AE_GRID_WIDTH + column;
+				const struct t31_ae_cell &cell = stats->ae[row][column];
+				double luma = cell.samples ?
+					static_cast<double>(cell.sum) / cell.samples : mean;
+
+				frameShape[index] = luma;
+				shapeMean += luma;
+				++validCells;
+			}
+		}
+		shapeMean /= std::max(validCells, 1U);
+		double difference = 0.0;
+		for (unsigned int index = 0; index < previousAeShape_.size(); ++index) {
+			frameShape[index] /= std::max(shapeMean, 1.0);
+			if (previousAeShapeValid_)
+				difference += std::abs(frameShape[index] -
+						       previousAeShape_[index]);
+			previousAeShape_[index] = frameShape[index];
+		}
+		if (previousAeShapeValid_) {
+			difference /= previousAeShape_.size();
+			double instantaneous = std::min(1.0, difference / 0.20);
+
+			motionEstimate_ = 0.75 * motionEstimate_ +
+					  0.25 * instantaneous;
+		}
+		previousAeShapeValid_ = true;
+	}
 	if (!initial)
 		++frameCount_;
 	if (autoExposure_ && aeValid && aeAbsoluteError < 4)
@@ -1529,11 +1960,34 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			<< " awb_exposure_usable=" << awbExposureUsable
 			<< " valid=0x" << std::hex << stats->valid << std::dec;
 
+	bool updateMdns = !mdnsConfigured_;
+	bool updateLocalContrast = !localContrastConfigured_;
+	if (!initial && aeValid) {
+		bool mdnsCadence = stats->sequence >= mdnsLastSequence_ + 8;
+		double gainDifference = std::abs(
+			static_cast<double>(gainLog2Q16_) - programmedMdnsGainLog2Q16_) /
+			kGainQ16Scale;
+		double motionDifference = std::abs(motionEstimate_ -
+						  programmedMdnsMotion_);
+
+		if (mdnsCadence && mdnsStrength_ > 0.0 &&
+		    (gainDifference >= 0.125 || motionDifference >= 0.08))
+			updateMdns = true;
+
+		bool localCadence = stats->sequence >= localContrastLastSequence_ + 8;
+		unsigned int meanDifference = localContrastLastMean_ > mean ?
+			localContrastLastMean_ - mean : mean - localContrastLastMean_;
+		if (localCadence && (localContrastStrength_ > 0.0 || defogStrength_ > 0.0) &&
+		    (!localContrastStatsValid_ || meanDifference >= 6 ||
+		     stats->sequence >= localContrastLastSequence_ + 15))
+			updateLocalContrast = true;
+	}
+
 	if (!updateSensor && !updateDigitalGain && !updateWhiteBalance &&
 	    gammaConfigured_ &&
 	    blackLevelConfigured_ &&
 	    ccmConfigured_ && bcshConfigured_ && pipelineConfigured_ &&
-	    filtersConfigured_)
+	    filtersConfigured_ && !updateMdns && !updateLocalContrast)
 		return -EAGAIN;
 
 	struct t31_isp_params *params =
@@ -2328,44 +2782,32 @@ int IPAT31::processStatistics(const struct t31_isp_stats *stats,
 			memcpy(params->sharpen.uu_slope, slopes, sizeof(slopes));
 			memcpy(params->sharpen.flat_slope, slopes, sizeof(slopes));
 		}
-		if (mdnsReferenceProfile_) {
-			const uint32_t *word = gc2053MdnsReference;
-
-			static_assert(sizeof(gc2053MdnsReference) / sizeof(uint32_t) ==
-					      T31_MDNS_Y_3D_WORDS + T31_MDNS_Y_2D_WORDS +
-						      T31_MDNS_C_3D_WORDS + T31_MDNS_C_2D_WORDS,
-				      "MDNS reference family sizes changed");
-			params->mdns.enabled = 1;
-			params->mdns.top_function = 0x11111111;
-			params->mdns.aux_function = 0x00f13101;
-			params->mdns.debug = 0;
-			memcpy(params->mdns.y_3d, word, sizeof(params->mdns.y_3d));
-			word += T31_MDNS_Y_3D_WORDS;
-			memcpy(params->mdns.y_2d, word, sizeof(params->mdns.y_2d));
-			word += T31_MDNS_Y_2D_WORDS;
-			memcpy(params->mdns.c_3d, word, sizeof(params->mdns.c_3d));
-			word += T31_MDNS_C_3D_WORDS;
-			memcpy(params->mdns.c_2d, word, sizeof(params->mdns.c_2d));
-		}
-		static_assert(sizeof(gc2053LocalContrastReference) / sizeof(uint32_t) ==
-				      T31_LOCAL_CONTRAST_WORDS,
-			      "local-contrast reference layout changed");
-		if (localContrastReferenceProfile_) {
-			params->local_contrast.enabled = 1;
-			params->local_contrast.word_count =
-				T31_LOCAL_CONTRAST_WORDS;
-			memcpy(params->local_contrast.words,
-			       gc2053LocalContrastReference,
-			       sizeof(gc2053LocalContrastReference));
-		}
 		params->update_mask |= T31_PARAMS_UPDATE_SDNS |
 				       T31_PARAMS_UPDATE_DPC |
 				       T31_PARAMS_UPDATE_RDNS |
 				       T31_PARAMS_UPDATE_DENOISE |
-				       T31_PARAMS_UPDATE_SHARPEN |
-				       T31_PARAMS_UPDATE_MDNS |
-				       T31_PARAMS_UPDATE_LOCAL_CONTRAST;
+				       T31_PARAMS_UPDATE_SHARPEN;
 		filtersConfigured_ = true;
+	}
+	if (updateMdns) {
+		generateMdns(&params->mdns, mdnsStrength_,
+			     linearGain(gainLog2Q16_), motionEstimate_);
+		params->update_mask |= T31_PARAMS_UPDATE_MDNS;
+		mdnsConfigured_ = true;
+		programmedMdnsGainLog2Q16_ = gainLog2Q16_;
+		programmedMdnsMotion_ = motionEstimate_;
+		mdnsLastSequence_ = initial ? 0 : stats->sequence;
+	}
+	if (updateLocalContrast) {
+		generateLocalContrast(&params->local_contrast, stats,
+				      localContrastStrength_, defogStrength_);
+		params->update_mask |= T31_PARAMS_UPDATE_LOCAL_CONTRAST;
+		localContrastConfigured_ = true;
+		localContrastLastSequence_ = initial ? 0 : stats->sequence;
+		if (!initial && aeValid) {
+			localContrastLastMean_ = mean;
+			localContrastStatsValid_ = true;
+		}
 	}
 
 	if (initial)
