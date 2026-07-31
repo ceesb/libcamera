@@ -26,6 +26,7 @@ public:
 	~FileSink();
 
 	int setFilePattern(const std::string &pattern);
+	void skipFrames(unsigned int count) { skipFrames_ = count; }
 
 	int configure(const libcamera::CameraConfiguration &config) override;
 
@@ -52,6 +53,7 @@ private:
 
 	std::string pattern_;
 	FileType fileType_;
+	unsigned int skipFrames_ = 0;
 
 	std::map<const libcamera::Stream *, std::string> streamNames_;
 	std::map<libcamera::FrameBuffer *, std::unique_ptr<Image>> mappedBuffers_;

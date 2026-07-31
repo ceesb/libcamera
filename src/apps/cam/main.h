@@ -25,4 +25,5 @@ enum {
 	OptStrictFormats = 257,
 	OptMetadata = 258,
 	OptCaptureScript = 259,
+	OptFileLast = 260,
 };

@@ -170,6 +170,10 @@ int CamApp::parseOptions(int argc, char *argv[])
 			 "The default file name is 'frame-#.bin'.",
 			 "file", ArgumentOptional, "filename", false,
 			 OptCamera);
+	parser.addOption(OptFileLast, OptionString,
+			 "Write only the final captured frame to a file (requires --capture)",
+			 "file-last", ArgumentRequired, "filename", false,
+			 OptCamera);
 #ifdef HAVE_SDL
 	parser.addOption(OptSDL, OptionNone, "Display viewfinder through SDL",
 			 "sdl", ArgumentNone, "", false, OptCamera);

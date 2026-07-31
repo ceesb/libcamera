@@ -279,6 +279,16 @@ int CameraSession::start()
 	captureCount_ = 0;
 	captureLimit_ = options_[OptCapture].toInteger();
 	printMetadata_ = options_.isSet(OptMetadata);
+	if (options_.isSet(OptFile) && options_.isSet(OptFileLast)) {
+		std::cerr << "--file and --file-last are mutually exclusive"
+			  << std::endl;
+		return -EINVAL;
+	}
+	if (options_.isSet(OptFileLast) && !captureLimit_) {
+		std::cerr << "--file-last requires a finite --capture count"
+			  << std::endl;
+		return -EINVAL;
+	}
 
 	ret = camera_->configure(config_.get());
 	if (ret < 0) {
@@ -305,15 +315,20 @@ int CameraSession::start()
 		sink_ = std::make_unique<SDLSink>();
 #endif
 
-	if (options_.isSet(OptFile)) {
+	if (options_.isSet(OptFile) || options_.isSet(OptFileLast)) {
 		std::unique_ptr<FileSink> sink =
 			std::make_unique<FileSink>(camera_.get(), streamNames_);
 
-		if (!options_[OptFile].toString().empty()) {
-			ret = sink->setFilePattern(options_[OptFile]);
+		const OptionValue &fileOption = options_.isSet(OptFileLast)
+						      ? options_[OptFileLast]
+						      : options_[OptFile];
+		if (!fileOption.toString().empty()) {
+			ret = sink->setFilePattern(fileOption.toString());
 			if (ret)
 				return ret;
 		}
+		if (options_.isSet(OptFileLast))
+			sink->skipFrames(captureLimit_ - 1);
 
 		sink_ = std::move(sink);
 	}

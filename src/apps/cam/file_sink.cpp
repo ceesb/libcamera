@@ -95,6 +95,11 @@ void FileSink::mapBuffer(FrameBuffer *buffer)
 
 bool FileSink::processRequest(Request *request)
 {
+	if (skipFrames_) {
+		skipFrames_--;
+		return true;
+	}
+
 	for (auto [stream, buffer] : request->buffers())
 		writeBuffer(stream, buffer, request->metadata());
 
