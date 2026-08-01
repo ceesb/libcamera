@@ -786,11 +786,13 @@ struct t31_sp_params {
 };
 
 /* The CCM is a conventional row-major RGB matrix in signed Q10. The kernel
- * converts it to the active T31 BCSH block's YUV-domain matrix; the similarly
- * named standalone CCM block is bypassed. Digital and white-balance gains are
- * linear Q16; sensor analogue gain is logarithmic as documented below. The
- * BCSH luma curve has two 10-bit (x, y) knots and three unsigned Q10 slopes.
- * The IPA synthesizes
+ * converts it through the capture format's full-range BT.601 basis to the
+ * active T31 BCSH block's YUV-domain matrix; the similarly named standalone
+ * CCM block is bypassed. The only currently supported pipeline requires DMSC
+ * and full-range BT.601 CSC to remain enabled. Digital and white-balance
+ * gains are linear Q16; sensor analogue gain is logarithmic as documented
+ * below. The BCSH luma curve has two 10-bit (x, y) knots and three unsigned
+ * Q10 slopes. The IPA synthesizes
  * it from tuning and standard controls; the kernel only validates and applies
  * it. The four BCSH saturation values are Q16 in the range 0..4 and use the
  * hardware's fixed, physically demonstrated threshold topology. The current
